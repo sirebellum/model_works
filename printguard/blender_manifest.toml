@@ -1,0 +1,31 @@
+schema_version = "1.0.0"
+
+id = "printguard"
+version = "0.1.0"
+name = "PrintGuard"
+tagline = "Support-safe 3D print reinforcer for thin miniature features"
+maintainer = "PrintGuard Contributors"
+type = "add-on"
+
+blender_version_min = "4.2.0"
+
+license = [
+  "SPDX:GPL-3.0-or-later",
+]
+
+tags = [
+  "Mesh",
+  "3D View",
+]
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "/tests/",
+  "/test_artifacts/",
+  "/.pytest_cache/",
+  "/.ruff_cache/",
+  "/pyproject.toml",
+  "/.git/",
+  "*.pyc",
+]

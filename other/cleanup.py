@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove disconnected floating pieces and crumbs from 3D .glb files while preserving textures and materials."""
+"""Remove disconnected floating pieces and crumbs from 3D .glb and .stl files."""
 
 from __future__ import annotations
 
@@ -71,6 +71,8 @@ ACCESSOR_TYPE_COUNTS: dict[str, int] = {
     "MAT4": 16,
 }
 
+SUPPORTED_EXTENSIONS = frozenset({".glb", ".stl"})
+
 STL_RECORD_DTYPE = np.dtype(
     [
         ("normal", "<f4", (3,)),
@@ -96,7 +98,7 @@ class ComponentInfo:
 
 @dataclass
 class CleanupStats:
-    """Summary of a single .glb cleanup operation."""
+    """Summary of a single .glb or .stl cleanup operation."""
 
     input_path: Path
     output_path: Path | None
@@ -115,7 +117,7 @@ class CleanupStats:
 
 @dataclass
 class BatchCleanupResult:
-    """Summary of a recursive directory .glb cleanup run."""
+    """Summary of a recursive directory cleanup run."""
 
     succeeded: list[CleanupStats] = field(default_factory=list)
     skipped: list[Path] = field(default_factory=list)
@@ -730,7 +732,7 @@ def _analyze_components(
         vert_offset += int(used_verts.size)
 
     if not used_tri_local_chunks:
-        raise ValueError("GLB contains no valid finite triangle geometry.")
+        raise ValueError("Model contains no valid finite triangle geometry.")
 
     all_used_pos = np.concatenate(used_positions_chunks, axis=0)
     all_tris = np.concatenate(used_tri_local_chunks, axis=0)
@@ -1297,6 +1299,249 @@ def _write_binary_stl(
     _atomic_write_bytes(dest, header + count_bytes + records.tobytes())
 
 
+@dataclass
+class _ParsedSTL:
+    """Parsed Binary or ASCII STL geometry and metadata."""
+
+    is_binary: bool
+    header: bytes
+    records: np.ndarray | None
+    solid_name: str
+    normals: np.ndarray | None
+    tris: np.ndarray
+
+
+def _looks_like_ascii_stl(data: bytes) -> bool:
+    """Return True if `data` appears to be an ASCII STL rather than a Binary STL."""
+    stripped = data.lstrip()
+    if stripped[:5].lower() != b"solid":
+        return False
+
+    if len(data) >= 84:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        if 84 + tri_count * 50 == len(data):
+            if b"\x00" in data:
+                return False
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                return False
+            return "endsolid" in text.lower()
+
+    return True
+
+
+def _parse_binary_stl(data: bytes) -> _ParsedSTL:
+    """Parse a Binary STL buffer into `_ParsedSTL`."""
+    if len(data) < 84:
+        raise ValueError("File is too small to be a valid Binary STL container.")
+    tri_count = struct.unpack_from("<I", data, 80)[0]
+    expected_len = 84 + tri_count * 50
+    if len(data) != expected_len:
+        raise ValueError(
+            f"Invalid Binary STL length: expected {expected_len} bytes for {tri_count} triangles, got {len(data)}."
+        )
+    if tri_count == 0:
+        raise ValueError("STL contains no valid triangle geometry.")
+
+    records = np.frombuffer(data, dtype=STL_RECORD_DTYPE, count=tri_count, offset=84)
+    tris = np.stack([records["v0"], records["v1"], records["v2"]], axis=1).astype(np.float64)
+    return _ParsedSTL(
+        is_binary=True,
+        header=data[:80],
+        records=records,
+        solid_name="",
+        normals=None,
+        tris=tris,
+    )
+
+
+def _parse_ascii_stl(data: bytes) -> _ParsedSTL:
+    """Parse an ASCII STL buffer (supporting multiple solid blocks) into `_ParsedSTL`."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Failed to decode ASCII STL as UTF-8: {exc}") from exc
+
+    solid_name = ""
+    has_solid_name = False
+    in_solid = False
+    in_facet = False
+    in_loop = False
+    current_normal: list[float] | None = None
+    current_verts: list[list[float]] = []
+
+    normals_list: list[list[float]] = []
+    tris_list: list[list[list[float]]] = []
+
+    for line_no, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        kw = parts[0].lower()
+
+        if not in_solid:
+            if kw == "solid":
+                in_solid = True
+                if not has_solid_name:
+                    solid_name = line[5:].strip()
+                    has_solid_name = True
+            else:
+                raise ValueError(f"Malformed ASCII STL at line {line_no}: expected 'solid', got {parts[0]!r}.")
+            continue
+
+        if in_loop:
+            if kw == "vertex":
+                if len(parts) != 4:
+                    raise ValueError(f"Malformed ASCII STL vertex at line {line_no}.")
+                if len(current_verts) >= 3:
+                    raise ValueError(f"Malformed ASCII STL at line {line_no}: more than 3 vertices in loop.")
+                try:
+                    current_verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
+                except ValueError as exc:
+                    raise ValueError(f"Invalid float in ASCII STL vertex at line {line_no}: {exc}") from exc
+            elif kw == "endloop" and len(parts) == 1:
+                if len(current_verts) != 3:
+                    raise ValueError(
+                        f"Malformed ASCII STL at line {line_no}: expected 3 vertices before 'endloop', got {len(current_verts)}."
+                    )
+                in_loop = False
+            else:
+                raise ValueError(f"Malformed ASCII STL inside loop at line {line_no}: {raw_line!r}.")
+            continue
+
+        if in_facet:
+            if kw == "outer" and len(parts) == 2 and parts[1].lower() == "loop":
+                if current_verts:
+                    raise ValueError(f"Malformed ASCII STL at line {line_no}: duplicate 'outer loop' in facet.")
+                in_loop = True
+            elif kw == "endfacet" and len(parts) == 1:
+                if current_normal is None or len(current_verts) != 3:
+                    raise ValueError(f"Malformed ASCII STL at line {line_no}: incomplete facet before 'endfacet'.")
+                normals_list.append(current_normal)
+                tris_list.append(current_verts)
+                current_normal = None
+                current_verts = []
+                in_facet = False
+            else:
+                raise ValueError(f"Malformed ASCII STL inside facet at line {line_no}: {raw_line!r}.")
+            continue
+
+        if kw == "facet" and len(parts) == 5 and parts[1].lower() == "normal":
+            try:
+                current_normal = [float(parts[2]), float(parts[3]), float(parts[4])]
+            except ValueError as exc:
+                raise ValueError(f"Invalid float in ASCII STL facet normal at line {line_no}: {exc}") from exc
+            current_verts = []
+            in_facet = True
+        elif kw == "endsolid":
+            in_solid = False
+        else:
+            raise ValueError(f"Malformed ASCII STL inside solid at line {line_no}: {raw_line!r}.")
+
+    if in_loop or in_facet or in_solid:
+        raise ValueError("Malformed ASCII STL: unexpected end of file before closing block.")
+
+    if not normals_list:
+        raise ValueError("STL contains no valid triangle geometry.")
+
+    return _ParsedSTL(
+        is_binary=False,
+        header=b"",
+        records=None,
+        solid_name=solid_name,
+        normals=np.array(normals_list, dtype=np.float64),
+        tris=np.array(tris_list, dtype=np.float64),
+    )
+
+
+def _parse_stl(data: bytes) -> _ParsedSTL:
+    """Parse either an ASCII or Binary STL byte buffer."""
+    if _looks_like_ascii_stl(data):
+        return _parse_ascii_stl(data)
+    return _parse_binary_stl(data)
+
+
+def _build_stl_bytes(parsed: _ParsedSTL, keep_mask: np.ndarray) -> bytes:
+    """Serialize kept facets of `_ParsedSTL` back to Binary or ASCII STL bytes."""
+    if not keep_mask.any():
+        raise ValueError("Cannot export STL: no kept triangles remain after cleanup.")
+
+    if parsed.is_binary:
+        assert parsed.records is not None
+        kept = np.ascontiguousarray(parsed.records[keep_mask])
+        count_bytes = struct.pack("<I", kept.shape[0])
+        return parsed.header + count_bytes + kept.tobytes()
+
+    assert parsed.normals is not None
+    kept_normals = parsed.normals[keep_mask]
+    kept_tris = parsed.tris[keep_mask]
+
+    header_line = f"solid {parsed.solid_name}" if parsed.solid_name else "solid"
+    footer_line = f"endsolid {parsed.solid_name}" if parsed.solid_name else "endsolid"
+    lines: list[str] = [header_line]
+    for n, tri in zip(kept_normals.tolist(), kept_tris.tolist()):
+        lines.append(f"  facet normal {n[0]!r} {n[1]!r} {n[2]!r}")
+        lines.append("    outer loop")
+        lines.append(f"      vertex {tri[0][0]!r} {tri[0][1]!r} {tri[0][2]!r}")
+        lines.append(f"      vertex {tri[1][0]!r} {tri[1][1]!r} {tri[1][2]!r}")
+        lines.append(f"      vertex {tri[2][0]!r} {tri[2][1]!r} {tri[2][2]!r}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append(footer_line)
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _validate_cleanup_options(
+    *,
+    in_place: bool,
+    output_path: str | Path | None,
+    keep_components: int,
+    min_ratio: float,
+    metric: str,
+    weld_tol: float,
+    connectivity: str,
+    stl_up_axis: str = "z",
+) -> None:
+    """Validate common cleanup options across GLB and STL cleaners."""
+    if in_place and output_path is not None:
+        raise ValueError("Cannot specify both output_path and in_place=True.")
+    if keep_components < 0:
+        raise ValueError(f"keep_components must be >= 0, got {keep_components}")
+    if not (0.0 <= min_ratio <= 1.0):
+        raise ValueError(f"min_ratio must be between 0.0 and 1.0 inclusive, got {min_ratio}")
+    if keep_components == 0 and min_ratio == 0.0:
+        raise ValueError("At least one of keep_components > 0 or min_ratio > 0.0 must be set.")
+    if metric not in ("area", "faces", "bbox"):
+        raise ValueError(f"metric must be 'area', 'faces', or 'bbox', got {metric!r}")
+    if weld_tol < 0.0 or not math.isfinite(weld_tol):
+        raise ValueError(f"weld_tol must be a finite non-negative number, got {weld_tol}")
+    if connectivity not in ("vertex", "edge"):
+        raise ValueError(f"connectivity must be 'vertex' or 'edge', got {connectivity!r}")
+    if stl_up_axis not in ("z", "y"):
+        raise ValueError(f"stl_up_axis must be 'z' or 'y', got {stl_up_axis!r}")
+
+
+def _resolve_single_output_path(
+    src: Path,
+    output_path: str | Path | None,
+    in_place: bool,
+    suffix: str,
+) -> Path:
+    """Determine destination file path for single-file cleanup."""
+    if in_place:
+        return src
+    if output_path is not None:
+        dest = Path(output_path)
+        if dest.exists() and dest.is_dir():
+            raise IsADirectoryError(f"output_path is a directory, expected a file path: {dest}")
+        return dest
+    if not suffix:
+        raise ValueError("suffix must be non-empty when output_path is omitted and in_place is False.")
+    return src.with_name(f"{src.stem}{suffix}{src.suffix}")
+
+
 def clean_glb_file(
     input_path: str | Path,
     output_path: str | Path | None = None,
@@ -1329,39 +1574,23 @@ def clean_glb_file(
         stl_up_axis: Target vertical axis for exported .stl ("z" rotates glTF Y-up to Z-up, or "y").
         dry_run: Inspect and compute component stats without writing any output files.
     """
-    if in_place and output_path is not None:
-        raise ValueError("Cannot specify both output_path and in_place=True.")
-    if keep_components < 0:
-        raise ValueError(f"keep_components must be >= 0, got {keep_components}")
-    if not (0.0 <= min_ratio <= 1.0):
-        raise ValueError(f"min_ratio must be between 0.0 and 1.0 inclusive, got {min_ratio}")
-    if keep_components == 0 and min_ratio == 0.0:
-        raise ValueError("At least one of keep_components > 0 or min_ratio > 0.0 must be set.")
-    if metric not in ("area", "faces", "bbox"):
-        raise ValueError(f"metric must be 'area', 'faces', or 'bbox', got {metric!r}")
-    if weld_tol < 0.0 or not math.isfinite(weld_tol):
-        raise ValueError(f"weld_tol must be a finite non-negative number, got {weld_tol}")
-    if connectivity not in ("vertex", "edge"):
-        raise ValueError(f"connectivity must be 'vertex' or 'edge', got {connectivity!r}")
-    if stl_up_axis not in ("z", "y"):
-        raise ValueError(f"stl_up_axis must be 'z' or 'y', got {stl_up_axis!r}")
+    _validate_cleanup_options(
+        in_place=in_place,
+        output_path=output_path,
+        keep_components=keep_components,
+        min_ratio=min_ratio,
+        metric=metric,
+        weld_tol=weld_tol,
+        connectivity=connectivity,
+        stl_up_axis=stl_up_axis,
+    )
 
     src = Path(input_path)
     if not src.is_file():
         raise FileNotFoundError(f"GLB file not found: {src}")
 
-    if in_place:
-        dest_glb: Path | None = src
-    elif output_path is not None:
-        dest_glb = Path(output_path)
-        if dest_glb.exists() and dest_glb.is_dir():
-            raise IsADirectoryError(f"output_path is a directory, expected a file path: {dest_glb}")
-    else:
-        if not suffix:
-            raise ValueError("suffix must be non-empty when output_path is omitted and in_place is False.")
-        dest_glb = src.with_name(f"{src.stem}{suffix}{src.suffix}")
-
-    dest_stl: Path | None = dest_glb.with_suffix(".stl") if (export_stl and dest_glb is not None) else None
+    dest_glb = _resolve_single_output_path(src, output_path, in_place, suffix)
+    dest_stl: Path | None = dest_glb.with_suffix(".stl") if export_stl else None
 
     raw_glb_bytes = src.read_bytes()
     gltf, bin_chunk, extra_chunks = _parse_glb(raw_glb_bytes)
@@ -1436,13 +1665,164 @@ def clean_glb_file(
     )
 
 
-def discover_glbs_recursive(
+def clean_stl_file(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    *,
+    in_place: bool = False,
+    suffix: str = "_clean",
+    keep_components: int = 1,
+    min_ratio: float = 0.0,
+    metric: str = "area",
+    weld_tol: float = 1e-5,
+    connectivity: str = "vertex",
+    dry_run: bool = False,
+) -> CleanupStats:
+    """
+    Remove disconnected floating pieces from a single .stl file (Binary or ASCII).
+
+    Preserves the input STL format (Binary stays Binary with original header/attr bytes;
+    ASCII stays ASCII with original solid name) and keeps original coordinate axes untouched.
+    """
+    _validate_cleanup_options(
+        in_place=in_place,
+        output_path=output_path,
+        keep_components=keep_components,
+        min_ratio=min_ratio,
+        metric=metric,
+        weld_tol=weld_tol,
+        connectivity=connectivity,
+    )
+
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"STL file not found: {src}")
+
+    dest_stl = _resolve_single_output_path(src, output_path, in_place, suffix)
+
+    raw_stl_bytes = src.read_bytes()
+    parsed = _parse_stl(raw_stl_bytes)
+    tri_count = parsed.tris.shape[0]
+
+    instance = _PrimitiveInstance(
+        node_idx=0,
+        mesh_idx=0,
+        prim_idx=0,
+        orig_prim_count=1,
+        pos_world=parsed.tris.reshape((-1, 3)),
+        faces_local=np.arange(tri_count * 3, dtype=np.int64).reshape((-1, 3)),
+        neg_det=False,
+        mode=PRIMITIVE_MODE_TRIANGLES,
+    )
+
+    (
+        per_inst_keep_masks,
+        component_infos,
+        total_faces,
+        kept_faces,
+        total_area,
+        kept_area,
+        any_dropped,
+    ) = _analyze_components(
+        instances=[instance],
+        weld_tol=weld_tol,
+        connectivity=connectivity,
+        metric=metric,
+        keep_components=keep_components,
+        min_ratio=min_ratio,
+    )
+
+    kept_comp_count = sum(1 for c in component_infos if c.kept)
+    removed_comp_count = len(component_infos) - kept_comp_count
+    removed_faces = total_faces - kept_faces
+    modified = any_dropped
+
+    if not dry_run:
+        if not modified:
+            if not (in_place and dest_stl.resolve() == src.resolve()):
+                _atomic_write_bytes(dest_stl, raw_stl_bytes)
+        else:
+            out_bytes = _build_stl_bytes(parsed, per_inst_keep_masks[0])
+            _atomic_write_bytes(dest_stl, out_bytes)
+
+    return CleanupStats(
+        input_path=src,
+        output_path=None if dry_run else dest_stl,
+        stl_path=None,
+        total_components=len(component_infos),
+        kept_components=kept_comp_count,
+        removed_components=removed_comp_count,
+        total_faces=total_faces,
+        kept_faces=kept_faces,
+        removed_faces=removed_faces,
+        total_area=total_area,
+        kept_area=kept_area,
+        modified=modified,
+        components=component_infos,
+    )
+
+
+def clean_file(
+    input_path: str | Path,
+    output_path: str | Path | None = None,
+    *,
+    in_place: bool = False,
+    suffix: str = "_clean",
+    keep_components: int = 1,
+    min_ratio: float = 0.0,
+    metric: str = "area",
+    weld_tol: float = 1e-5,
+    connectivity: str = "vertex",
+    export_stl: bool = False,
+    stl_up_axis: str = "z",
+    dry_run: bool = False,
+) -> CleanupStats:
+    """Clean a single .glb or .stl file, dispatching by file extension."""
+    src = Path(input_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Model file not found: {src}")
+
+    ext = src.suffix.lower()
+    if ext == ".glb":
+        return clean_glb_file(
+            input_path=src,
+            output_path=output_path,
+            in_place=in_place,
+            suffix=suffix,
+            keep_components=keep_components,
+            min_ratio=min_ratio,
+            metric=metric,
+            weld_tol=weld_tol,
+            connectivity=connectivity,
+            export_stl=export_stl,
+            stl_up_axis=stl_up_axis,
+            dry_run=dry_run,
+        )
+    if ext == ".stl":
+        return clean_stl_file(
+            input_path=src,
+            output_path=output_path,
+            in_place=in_place,
+            suffix=suffix,
+            keep_components=keep_components,
+            min_ratio=min_ratio,
+            metric=metric,
+            weld_tol=weld_tol,
+            connectivity=connectivity,
+            dry_run=dry_run,
+        )
+    raise ValueError(f"Unsupported file format: {src.suffix!r} (expected .glb or .stl)")
+
+
+def discover_models_recursive(
     root_dir: Path,
     exclude_suffix: str | None = None,
     exclude_dir: Path | None = None,
+    extensions: Sequence[str] | frozenset[str] = SUPPORTED_EXTENSIONS,
 ) -> list[Path]:
-    """Recursively find all .glb files (case-insensitive) in deterministic sorted order."""
-    glb_files: list[Path] = []
+    """Recursively find all matching model files (case-insensitive) in deterministic sorted order."""
+    ext_set = {e.lower() for e in extensions}
+    model_files: list[Path] = []
     resolved_exclude_dir = exclude_dir.resolve() if exclude_dir is not None else None
     suffix_cf = exclude_suffix.casefold() if exclude_suffix else None
 
@@ -1464,16 +1844,30 @@ def discover_glbs_recursive(
             if name.startswith("."):
                 continue
             candidate = current_dir / name
-            if candidate.suffix.lower() != ".glb" or not candidate.is_file():
+            if candidate.suffix.lower() not in ext_set or not candidate.is_file():
                 continue
             if suffix_cf and candidate.stem.casefold().endswith(suffix_cf):
                 continue
-            glb_files.append(candidate)
+            model_files.append(candidate)
 
-    return glb_files
+    return model_files
 
 
-def clean_glbs_from_directory(
+def discover_glbs_recursive(
+    root_dir: Path,
+    exclude_suffix: str | None = None,
+    exclude_dir: Path | None = None,
+) -> list[Path]:
+    """Recursively find all .glb files (case-insensitive) in deterministic sorted order."""
+    return discover_models_recursive(
+        root_dir,
+        exclude_suffix=exclude_suffix,
+        exclude_dir=exclude_dir,
+        extensions=(".glb",),
+    )
+
+
+def clean_directory(
     root_dir: str | Path,
     output_dir: str | Path | None = None,
     *,
@@ -1489,12 +1883,13 @@ def clean_glbs_from_directory(
     export_stl: bool = False,
     stl_up_axis: str = "z",
     dry_run: bool = False,
+    extensions: Sequence[str] | frozenset[str] = SUPPORTED_EXTENSIONS,
 ) -> BatchCleanupResult:
     """
-    Recursively scan `root_dir` for .glb files and clean floating pieces from each.
+    Recursively scan `root_dir` for .glb and/or .stl files and clean floating pieces from each.
 
-    If `output_dir` is None and `in_place` is False, writes `<stem><suffix>.glb` alongside each source file
-    (automatically skipping files already ending in `<suffix>.glb`).
+    If `output_dir` is None and `in_place` is False, writes `<stem><suffix><ext>` alongside each source file
+    (automatically skipping files already ending in `<suffix><ext>`).
     If `output_dir` is provided, mirrors the relative directory structure under `output_dir`.
     """
     if in_place and output_dir is not None:
@@ -1512,44 +1907,49 @@ def clean_glbs_from_directory(
         if resolved_out_dir.exists() and not resolved_out_dir.is_dir():
             raise NotADirectoryError(f"Output path exists and is not a directory: {resolved_out_dir}")
         if resolved_out_dir == root:
-            raise ValueError("output_dir cannot be identical to root_dir; omit -o to write *_clean.glb or use --in-place.")
+            raise ValueError(
+                "output_dir cannot be identical to root_dir; omit -o to write *_clean files or use --in-place."
+            )
 
+    ext_set = {e.lower() for e in extensions}
     exclude_suffix = suffix if (not in_place and resolved_out_dir is None) else None
-    glb_files = discover_glbs_recursive(
+    model_files = discover_models_recursive(
         root,
         exclude_suffix=exclude_suffix,
         exclude_dir=resolved_out_dir,
+        extensions=ext_set,
     )
     result = BatchCleanupResult()
-    total = len(glb_files)
+    total = len(model_files)
 
     if total == 0:
-        print(f"No .glb files found under {root}")
+        ext_label = "/".join(sorted(ext_set))
+        print(f"No {ext_label} files found under {root}")
         return result
 
-    for idx, src_glb in enumerate(glb_files, start=1):
-        rel_path = src_glb.relative_to(root)
+    for idx, src_file in enumerate(model_files, start=1):
+        rel_path = src_file.relative_to(root)
         if in_place:
-            dst_glb = src_glb
+            dst_file = src_file
         elif resolved_out_dir is not None:
-            dst_glb = resolved_out_dir / rel_path
+            dst_file = resolved_out_dir / rel_path
         else:
-            dst_glb = src_glb.with_name(f"{src_glb.stem}{suffix}{src_glb.suffix}")
+            dst_file = src_file.with_name(f"{src_file.stem}{suffix}{src_file.suffix}")
 
-        dst_stl = dst_glb.with_suffix(".stl") if export_stl else None
+        dst_stl = dst_file.with_suffix(".stl") if (export_stl and src_file.suffix.lower() == ".glb") else None
 
         if skip_existing and not in_place and not dry_run:
-            glb_exists = dst_glb.exists()
+            out_exists = dst_file.exists()
             stl_ready = (dst_stl is None) or dst_stl.exists()
-            if glb_exists and stl_ready:
-                print(f"[{idx}/{total}] Skipping existing: {dst_glb}")
-                result.skipped.append(dst_glb)
+            if out_exists and stl_ready:
+                print(f"[{idx}/{total}] Skipping existing: {dst_file}")
+                result.skipped.append(dst_file)
                 continue
 
         try:
-            stats = clean_glb_file(
-                input_path=src_glb,
-                output_path=None if in_place else dst_glb,
+            stats = clean_file(
+                input_path=src_file,
+                output_path=None if in_place else dst_file,
                 in_place=in_place,
                 suffix=suffix,
                 keep_components=keep_components,
@@ -1573,24 +1973,61 @@ def clean_glbs_from_directory(
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             print(f"[{idx}/{total}] ERROR on {rel_path}: {err_msg}", file=sys.stderr)
-            result.failed.append((src_glb, err_msg))
+            result.failed.append((src_file, err_msg))
             if fail_fast:
                 break
 
     return result
 
 
+def clean_glbs_from_directory(
+    root_dir: str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    in_place: bool = False,
+    suffix: str = "_clean",
+    skip_existing: bool = False,
+    fail_fast: bool = False,
+    keep_components: int = 1,
+    min_ratio: float = 0.0,
+    metric: str = "area",
+    weld_tol: float = 1e-5,
+    connectivity: str = "vertex",
+    export_stl: bool = False,
+    stl_up_axis: str = "z",
+    dry_run: bool = False,
+) -> BatchCleanupResult:
+    """Recursively scan `root_dir` for .glb files and clean floating pieces from each."""
+    return clean_directory(
+        root_dir=root_dir,
+        output_dir=output_dir,
+        in_place=in_place,
+        suffix=suffix,
+        skip_existing=skip_existing,
+        fail_fast=fail_fast,
+        keep_components=keep_components,
+        min_ratio=min_ratio,
+        metric=metric,
+        weld_tol=weld_tol,
+        connectivity=connectivity,
+        export_stl=export_stl,
+        stl_up_axis=stl_up_axis,
+        dry_run=dry_run,
+        extensions=(".glb",),
+    )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Remove disconnected floating pieces and artifacts from a single .glb file, "
-            "or recursively from all .glb files inside a directory."
+            "Remove disconnected floating pieces and artifacts from a single .glb or .stl file, "
+            "or recursively from all .glb and .stl files inside a directory."
         )
     )
     parser.add_argument(
         "target",
         type=Path,
-        help="Path to a single .glb file OR a root directory to scan recursively",
+        help="Path to a single .glb/.stl file OR a root directory to scan recursively",
     )
     parser.add_argument(
         "-o",
@@ -1598,14 +2035,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         type=Path,
         default=None,
         help=(
-            "Output path: file path in single-GLB mode (default: <stem>_clean.glb), or mirrored root "
-            "output directory in directory mode (default: save <stem>_clean.glb alongside each .glb)."
+            "Output path: file path in single-file mode (default: <stem>_clean<ext>), or mirrored root "
+            "output directory in directory mode (default: save <stem>_clean<ext> alongside each file)."
         ),
     )
     parser.add_argument(
         "--in-place",
         action="store_true",
-        help="Atomically overwrite source .glb file(s) in-place (cannot be combined with -o/--output)",
+        help="Atomically overwrite source file(s) in-place (cannot be combined with -o/--output)",
     )
     parser.add_argument(
         "--suffix",
@@ -1646,13 +2083,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--export-stl",
         action="store_true",
-        help="Also export cleaned geometry as a binary .stl alongside each output .glb",
+        help="Also export cleaned geometry as a binary .stl alongside each output .glb (ignored for .stl inputs)",
     )
     parser.add_argument(
         "--stl-up-axis",
         choices=["z", "y"],
         default="z",
-        help="Target vertical axis for --export-stl: 'z' (rotates glTF Y-up to Z-up) or 'y' (default: z)",
+        help="Target vertical axis for --export-stl on .glb inputs: 'z' (rotates glTF Y-up to Z-up) or 'y' (default: z)",
     )
     parser.add_argument(
         "--dry-run",
@@ -1662,12 +2099,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Directory mode: skip files whose destination .glb (and .stl if --export-stl) already exists",
+        help="Directory mode: skip files whose destination file (and .stl if --export-stl on .glb) already exists",
     )
     parser.add_argument(
         "--fail-fast",
         action="store_true",
-        help="Directory mode: abort immediately if any .glb fails to process",
+        help="Directory mode: abort immediately if any file fails to process",
     )
     args = parser.parse_args(argv)
     if args.in_place and args.output is not None:
@@ -1691,7 +2128,7 @@ if __name__ == "__main__":
     cli_args = parse_args()
 
     if cli_args.target.is_dir():
-        batch = clean_glbs_from_directory(
+        batch = clean_directory(
             root_dir=cli_args.target,
             output_dir=cli_args.output,
             in_place=cli_args.in_place,
@@ -1713,7 +2150,7 @@ if __name__ == "__main__":
         if batch.failed:
             sys.exit(1)
     else:
-        single_stats = clean_glb_file(
+        single_stats = clean_file(
             input_path=cli_args.target,
             output_path=cli_args.output,
             in_place=cli_args.in_place,

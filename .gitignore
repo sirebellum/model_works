@@ -1,2 +1,7 @@
 /.venv
 /__pycache__
+/test_artifacts/
+test_artifacts/
+.pytest_cache/
+.ruff_cache/
+*.pyc

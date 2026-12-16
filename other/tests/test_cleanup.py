@@ -283,6 +283,85 @@ def _build_simple_glb(
     return cleanup._build_glb(gltf, bytes(bin_buf))
 
 
+def _build_binary_stl(
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    header: bytes = b"Test Binary STL",
+    attrs: np.ndarray | None = None,
+) -> bytes:
+    """Build a valid Binary STL byte buffer from geometry parts."""
+    tri_chunks: list[np.ndarray] = []
+    for pos, _norm, _uv, idx in parts:
+        faces = idx.reshape((-1, 3))
+        tri_chunks.append(pos[faces].astype("<f4"))
+    all_tris = np.concatenate(tri_chunks, axis=0) if tri_chunks else np.zeros((0, 3, 3), dtype="<f4")
+    v0 = all_tris[:, 0, :]
+    v1 = all_tris[:, 1, :]
+    v2 = all_tris[:, 2, :]
+    normals = np.cross(v1 - v0, v2 - v0)
+    norms = np.linalg.norm(normals, axis=1, keepdims=True)
+    unit_normals = np.divide(normals, norms, out=np.zeros_like(normals), where=norms > 0.0)
+
+    records = np.empty(all_tris.shape[0], dtype=cleanup.STL_RECORD_DTYPE)
+    records["normal"] = unit_normals.astype("<f4")
+    records["v0"] = v0
+    records["v1"] = v1
+    records["v2"] = v2
+    if attrs is not None:
+        records["attr"] = attrs
+    else:
+        records["attr"] = 0
+
+    header_bytes = header[:80].ljust(80, b"\x00")
+    return header_bytes + struct.pack("<I", all_tris.shape[0]) + records.tobytes()
+
+
+def _build_ascii_stl(
+    parts: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    solid_name: str = "test_solid",
+    multi_solid: bool = False,
+    crlf: bool = False,
+) -> bytes:
+    """Build a valid ASCII STL byte buffer from geometry parts."""
+    newline = "\r\n" if crlf else "\n"
+    lines: list[str] = []
+
+    def _append_part_facets(pos: np.ndarray, idx: np.ndarray) -> None:
+        tris = pos[idx.reshape((-1, 3))].astype(np.float64)
+        for tri in tris:
+            v0, v1, v2 = tri[0], tri[1], tri[2]
+            n = np.cross(v1 - v0, v2 - v0)
+            norm = float(np.linalg.norm(n))
+            if norm > 0.0:
+                n = n / norm
+            else:
+                n = np.zeros(3, dtype=np.float64)
+            n_list = n.tolist()
+            t_list = tri.tolist()
+            lines.append(f"  facet normal {n_list[0]!r} {n_list[1]!r} {n_list[2]!r}")
+            lines.append("    outer loop")
+            lines.append(f"      vertex {t_list[0][0]!r} {t_list[0][1]!r} {t_list[0][2]!r}")
+            lines.append(f"      vertex {t_list[1][0]!r} {t_list[1][1]!r} {t_list[1][2]!r}")
+            lines.append(f"      vertex {t_list[2][0]!r} {t_list[2][1]!r} {t_list[2][2]!r}")
+            lines.append("    endloop")
+            lines.append("  endfacet")
+
+    if multi_solid:
+        for p_idx, (pos, _norm, _uv, idx) in enumerate(parts):
+            name = f"{solid_name}_{p_idx}"
+            lines.append(f"solid {name}")
+            _append_part_facets(pos, idx)
+            lines.append(f"endsolid {name}")
+    else:
+        lines.append(f"solid {solid_name}")
+        for pos, _norm, _uv, idx in parts:
+            _append_part_facets(pos, idx)
+        lines.append(f"endsolid {solid_name}")
+
+    return (newline.join(lines) + newline).encode("utf-8")
+
+
 class TestCleanup(unittest.TestCase):
     def test_basic_floater_removal_and_bounds(self) -> None:
         main_box = _box_mesh(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
@@ -695,6 +774,287 @@ class TestCleanup(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(proc.returncode, 0)
+
+    def test_stl_binary_floater_removal_preserves_header_attr_and_axes(self) -> None:
+        # Tall Y-extent box so we also verify axes are NOT rotated when cleaning an STL
+        main_box = _box_mesh(0.0, 0.0, 0.0, 0.5, 2.0, 0.5)
+        crumb1 = _box_mesh(8.0, 0.0, 0.0, 0.2, 0.2, 0.2)
+        crumb2 = _box_mesh(-6.0, 4.0, 1.0, 0.1, 0.1, 0.1)
+        attrs = np.array([100 + i for i in range(36)], dtype="<u2")
+        header = b"Custom Binary Header 12345"
+        stl_bytes = _build_binary_stl([main_box, crumb1, crumb2], header=header, attrs=attrs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "mesh.stl"
+            src.write_bytes(stl_bytes)
+
+            stats = cleanup.clean_stl_file(src)
+            self.assertEqual(stats.output_path, Path(tmp) / "mesh_clean.stl")
+            self.assertIsNone(stats.stl_path)
+            self.assertTrue(stats.modified)
+            self.assertEqual(stats.total_components, 3)
+            self.assertEqual(stats.kept_components, 1)
+            self.assertEqual(stats.removed_components, 2)
+            self.assertEqual(stats.total_faces, 36)
+            self.assertEqual(stats.kept_faces, 12)
+            self.assertEqual(stats.removed_faces, 24)
+
+            out_bytes = stats.output_path.read_bytes()
+            self.assertEqual(out_bytes[:80], header.ljust(80, b"\x00"))
+            tri_count = struct.unpack_from("<I", out_bytes, 80)[0]
+            self.assertEqual(tri_count, 12)
+            self.assertEqual(len(out_bytes), 84 + 12 * 50)
+            records = np.frombuffer(out_bytes[84:], dtype=cleanup.STL_RECORD_DTYPE)
+            self.assertTrue(np.array_equal(records["attr"], attrs[:12]))
+
+            # Verify axes untouched (Y remains tall axis)
+            pv_mesh = exhibit._load_and_normalize_mesh(stats.output_path, up_axis="z")
+            bounds = pv_mesh.bounds
+            self.assertGreater(bounds[3] - bounds[2], (bounds[5] - bounds[4]) * 3.0)
+
+            re_stats = cleanup.clean_stl_file(stats.output_path, dry_run=True)
+            self.assertEqual(re_stats.total_components, 1)
+            self.assertEqual(re_stats.kept_faces, 12)
+
+    def test_stl_binary_with_solid_prefix_header(self) -> None:
+        main_box = _box_mesh(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+        crumb = _box_mesh(10.0, 0.0, 0.0, 0.2, 0.2, 0.2)
+        stl_bytes = _build_binary_stl([main_box, crumb], header=b"solid exported_from_cad_tool")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "solid_hdr.stl"
+            src.write_bytes(stl_bytes)
+
+            stats = cleanup.clean_stl_file(src)
+            self.assertTrue(stats.modified)
+            self.assertEqual(stats.kept_faces, 12)
+            out_bytes = stats.output_path.read_bytes()
+            self.assertTrue(out_bytes[:80].startswith(b"solid exported_from_cad_tool"))
+            self.assertEqual(struct.unpack_from("<I", out_bytes, 80)[0], 12)
+
+    def test_stl_ascii_floater_removal_and_multisolid(self) -> None:
+        main_box = _box_mesh(0.0, 0.0, 0.0, 2.0, 2.0, 2.0)
+        crumb = _box_mesh(12.0, 0.0, 0.0, 0.1, 0.1, 0.1)
+        ascii_bytes = _build_ascii_stl([main_box, crumb], solid_name="hero", multi_solid=True, crlf=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ascii_hero.stl"
+            src.write_bytes(ascii_bytes)
+
+            stats = cleanup.clean_stl_file(src)
+            self.assertTrue(stats.modified)
+            self.assertEqual(stats.total_components, 2)
+            self.assertEqual(stats.kept_components, 1)
+            self.assertEqual(stats.kept_faces, 12)
+
+            out_text = stats.output_path.read_text(encoding="utf-8")
+            self.assertTrue(out_text.startswith("solid hero_0\n"))
+            self.assertTrue(out_text.rstrip().endswith("endsolid hero_0"))
+            self.assertEqual(out_text.count("endfacet"), 12)
+
+            pv_mesh = exhibit._load_and_normalize_mesh(stats.output_path, up_axis="z")
+            self.assertEqual(pv_mesh.n_cells, 12)
+
+            re_stats = cleanup.clean_stl_file(stats.output_path, dry_run=True)
+            self.assertEqual(re_stats.total_components, 1)
+            self.assertEqual(re_stats.kept_faces, 12)
+
+    def test_stl_already_clean_fast_path_binary_and_ascii(self) -> None:
+        box = _box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+        bin_bytes = _build_binary_stl([box], header=b"Clean Binary")
+        ascii_bytes = _build_ascii_stl([box], solid_name="clean_ascii", crlf=True)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_src = Path(tmp) / "clean_bin.stl"
+            bin_src.write_bytes(bin_bytes)
+            bin_stats = cleanup.clean_stl_file(bin_src)
+            self.assertFalse(bin_stats.modified)
+            self.assertEqual(bin_stats.output_path.read_bytes(), bin_bytes)
+
+            ascii_src = Path(tmp) / "clean_ascii.stl"
+            ascii_src.write_bytes(ascii_bytes)
+            ascii_stats = cleanup.clean_stl_file(ascii_src)
+            self.assertFalse(ascii_stats.modified)
+            self.assertEqual(ascii_stats.output_path.read_bytes(), ascii_bytes)
+
+    def test_stl_connectivity_min_ratio_and_in_place(self) -> None:
+        # Bowtie meeting at single vertex (0,0,0) + detached small triangle
+        pos = np.array(
+            [
+                [0.0, 0.0, 0.0],
+                [-2.0, 2.0, 0.0],
+                [-2.0, -2.0, 0.0],
+                [2.0, 2.0, 0.0],
+                [2.0, -2.0, 0.0],
+                [10.0, 0.0, 0.0],
+                [11.0, 0.0, 0.0],
+                [10.0, 1.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        idx = np.array([0, 2, 1, 0, 3, 4, 5, 6, 7], dtype=np.uint16)
+        norm = np.zeros_like(pos)
+        uv = np.zeros((pos.shape[0], 2), dtype=np.float32)
+        stl_bytes = _build_binary_stl([(pos, norm, uv, idx)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "bowtie.stl"
+            src.write_bytes(stl_bytes)
+
+            s_vert = cleanup.clean_file(src, output_path=Path(tmp) / "v.stl", connectivity="vertex")
+            self.assertEqual(s_vert.total_components, 2)
+            self.assertEqual(s_vert.kept_faces, 2)
+
+            s_edge = cleanup.clean_file(src, output_path=Path(tmp) / "e.stl", connectivity="edge")
+            self.assertEqual(s_edge.total_components, 3)
+            self.assertEqual(s_edge.kept_faces, 1)
+
+            s_ratio = cleanup.clean_file(
+                src,
+                output_path=Path(tmp) / "r.stl",
+                connectivity="edge",
+                keep_components=0,
+                min_ratio=0.5,
+            )
+            self.assertEqual(s_ratio.kept_components, 2)
+            self.assertEqual(s_ratio.kept_faces, 2)
+
+            # export_stl=True is ignored for .stl inputs (stl_path=None)
+            s_exp = cleanup.clean_file(src, output_path=Path(tmp) / "exp.stl", export_stl=True, stl_up_axis="z")
+            self.assertIsNone(s_exp.stl_path)
+
+            # dry_run leaves no output
+            dry_out = Path(tmp) / "dry.stl"
+            s_dry = cleanup.clean_file(src, output_path=dry_out, dry_run=True)
+            self.assertIsNone(s_dry.output_path)
+            self.assertFalse(dry_out.exists())
+
+            # in_place overwrites source
+            s_ip = cleanup.clean_file(src, in_place=True)
+            self.assertEqual(s_ip.output_path, src)
+            self.assertEqual(s_ip.kept_faces, 2)
+            self.assertEqual(cleanup.clean_file(src, dry_run=True).total_components, 1)
+
+    def test_mixed_glb_and_stl_directory_batch(self) -> None:
+        dirty_parts = [_box_mesh(0.0, 0.0, 0.0, 2.0, 2.0, 2.0), _box_mesh(9.0, 0.0, 0.0, 0.1, 0.1, 0.1)]
+        clean_parts = [_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)]
+        dirty_glb = _build_simple_glb(dirty_parts)
+        dirty_bin_stl = _build_binary_stl(dirty_parts)
+        clean_ascii_stl = _build_ascii_stl(clean_parts)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mixed"
+            (root / "a").mkdir(parents=True)
+            (root / "a" / "b").mkdir(parents=True)
+            (root / ".hidden").mkdir(parents=True)
+
+            (root / "a" / "model1.glb").write_bytes(dirty_glb)
+            (root / "a" / "mesh1.stl").write_bytes(dirty_bin_stl)
+            (root / "a" / "b" / "MESH2.STL").write_bytes(clean_ascii_stl)
+            (root / ".hidden" / "skip.stl").write_bytes(dirty_bin_stl)
+            (root / "a" / "existing_clean.stl").write_bytes(dirty_bin_stl)
+
+            # 1. Default recursive sibling mode
+            res1 = cleanup.clean_directory(root)
+            self.assertEqual(len(res1.succeeded), 3)
+            self.assertEqual(len(res1.failed), 0)
+            self.assertTrue((root / "a" / "model1_clean.glb").is_file())
+            self.assertTrue((root / "a" / "mesh1_clean.stl").is_file())
+            self.assertTrue((root / "a" / "b" / "MESH2_clean.STL").is_file())
+            self.assertFalse((root / ".hidden" / "skip_clean.stl").exists())
+            self.assertFalse((root / "a" / "existing_clean_clean.stl").exists())
+
+            # 2. skip_existing=True
+            res2 = cleanup.clean_directory(root, skip_existing=True)
+            self.assertEqual(len(res2.succeeded), 0)
+            self.assertEqual(len(res2.skipped), 3)
+
+            # 3. Mirrored nested output_dir with export_stl=True (only GLBs produce companion .stl)
+            nested_out = root / "cleaned_out"
+            res3 = cleanup.clean_directory(root, output_dir=nested_out, export_stl=True)
+            self.assertGreaterEqual(len(res3.succeeded), 4)
+            self.assertTrue((nested_out / "a" / "model1.glb").is_file())
+            self.assertTrue((nested_out / "a" / "model1.stl").is_file())
+            self.assertTrue((nested_out / "a" / "mesh1.stl").is_file())
+            self.assertTrue((nested_out / "a" / "b" / "MESH2.STL").is_file())
+
+            # 4. In-place mode
+            ip_root = Path(tmp) / "inplace_mixed"
+            (ip_root / "sub").mkdir(parents=True)
+            ip_stl = ip_root / "sub" / "hero.stl"
+            ip_stl.write_bytes(dirty_bin_stl)
+            res_ip = cleanup.clean_directory(ip_root, in_place=True)
+            self.assertEqual(len(res_ip.succeeded), 1)
+            self.assertEqual(cleanup.clean_file(ip_stl, dry_run=True).total_components, 1)
+
+    def test_stl_error_handling_and_cli(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "cleanup.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Truncated binary STL
+            trunc_path = Path(tmp) / "trunc.stl"
+            trunc_path.write_bytes(b"short" * 4)
+            with self.assertRaises(ValueError):
+                cleanup.clean_stl_file(trunc_path)
+
+            # 2. 0-triangle binary STL
+            zero_path = Path(tmp) / "zero.stl"
+            zero_path.write_bytes(_build_binary_stl([]))
+            with self.assertRaises(ValueError):
+                cleanup.clean_stl_file(zero_path)
+
+            # 3. Malformed and empty ASCII STLs
+            bad_ascii = Path(tmp) / "bad_ascii.stl"
+            bad_ascii.write_text("solid broken\n  facet normal 0 0 1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cleanup.clean_stl_file(bad_ascii)
+
+            empty_ascii = Path(tmp) / "empty_ascii.stl"
+            empty_ascii.write_text("solid empty\nendsolid empty\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cleanup.clean_stl_file(empty_ascii)
+
+            # 4. All-NaN STL
+            nan_pos = np.full((3, 3), np.nan, dtype=np.float32)
+            nan_norm = np.zeros((3, 3), dtype=np.float32)
+            nan_uv = np.zeros((3, 2), dtype=np.float32)
+            nan_idx = np.array([0, 1, 2], dtype=np.uint16)
+            nan_path = Path(tmp) / "nan.stl"
+            nan_path.write_bytes(_build_binary_stl([(nan_pos, nan_norm, nan_uv, nan_idx)]))
+            with self.assertRaises(ValueError):
+                cleanup.clean_stl_file(nan_path)
+
+            # 5. Unsupported extension in clean_file
+            obj_path = Path(tmp) / "model.obj"
+            obj_path.write_text("v 0 0 0\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                cleanup.clean_file(obj_path)
+
+            # 6. CLI single .stl file
+            cli_dir = Path(tmp) / "cli_stls"
+            cli_dir.mkdir()
+            dirty_stl = _build_binary_stl(
+                [_box_mesh(0.0, 0.0, 0.0, 2.0, 2.0, 2.0), _box_mesh(10.0, 0.0, 0.0, 0.1, 0.1, 0.1)]
+            )
+            single_stl = cli_dir / "part.stl"
+            single_stl.write_bytes(dirty_stl)
+            proc_single = subprocess.run(
+                [sys.executable, str(script_path), str(single_stl)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_single.returncode, 0, msg=proc_single.stderr)
+            self.assertTrue((cli_dir / "part_clean.stl").is_file())
+
+            # 7. CLI directory of .stl files
+            proc_dir = subprocess.run(
+                [sys.executable, str(script_path), str(cli_dir), "-o", str(Path(tmp) / "cli_out")],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc_dir.returncode, 0, msg=proc_dir.stderr)
+            self.assertTrue((Path(tmp) / "cli_out" / "part.stl").is_file())
 
 
 if __name__ == "__main__":
