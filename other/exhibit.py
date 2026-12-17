@@ -467,10 +467,15 @@ def _configure_studio_plotter(
     return plotter, distance
 
 
+def default_exhibit_output_path(stl_path: Path) -> Path:
+    """Return the default exhibit GIF path (`<stem>_exhibit.gif` next to `stl_path`)."""
+    return stl_path.with_name(f"{stl_path.stem}_exhibit.gif")
+
+
 def create_exhibit_gif(
     stl_path: str | Path,
-    image_paths: Sequence[str | Path],
-    output_path: str | Path,
+    image_paths: Sequence[str | Path] | None = None,
+    output_path: str | Path | None = None,
     stl_ratio: float = 0.75,
     width: int = 800,
     height: int = 900,
@@ -482,6 +487,7 @@ def create_exhibit_gif(
     up_axis: str = "z",
     fit_mode: str = "contain",
     image_palette_colors: int = 192,
+    auto_discover_images: bool = True,
     warn_if_no_images: bool = True,
 ) -> Path:
     """
@@ -489,8 +495,11 @@ def create_exhibit_gif(
 
     Args:
         stl_path: Path to the input .stl file.
-        image_paths: Sequence of static image paths (0 or more) displayed along the bottom.
-        output_path: Destination .gif path.
+        image_paths: Sequence of static image paths displayed along the bottom. If None, sibling
+            static images in ``stl_path``'s directory are picked up automatically when
+            ``auto_discover_images`` is True. Pass an explicit sequence (including ``()``) to
+            override auto-discovery.
+        output_path: Destination .gif path. Defaults to ``<stl_stem>_exhibit.gif`` alongside ``stl_path``.
         stl_ratio: Decimal in [0.0, 1.0] controlling STL viewport height share (1.0 = 100% STL).
         width: Output GIF width in pixels (> 0).
         height: Output GIF height in pixels (> 0).
@@ -502,6 +511,8 @@ def create_exhibit_gif(
         up_axis: Vertical axis of the STL ('z', '-z', 'y', '-y', 'x', '-x').
         fit_mode: 'contain' (preserve full image) or 'cover' (fill slot).
         image_palette_colors: GIF palette slots (16..240) dedicated to bottom images when both regions are shown.
+        auto_discover_images: Automatically include sibling images in ``stl_path``'s directory
+            when ``image_paths`` is None.
         warn_if_no_images: Emit a UserWarning when stl_ratio < 1.0 and image_paths is empty.
     """
     if not (0.0 <= stl_ratio <= 1.0):
@@ -519,14 +530,21 @@ def create_exhibit_gif(
     if not (16 <= image_palette_colors <= 240):
         raise ValueError(f"image_palette_colors must be between 16 and 240, got {image_palette_colors}")
 
-    out = Path(output_path)
+    stl_file = Path(stl_path)
+    out = Path(output_path) if output_path is not None else default_exhibit_output_path(stl_file)
     if out.exists() and out.is_dir():
         raise IsADirectoryError(f"output_path is a directory, expected a file path: {out}")
 
     bg_rgb, bg_hex = _normalize_color(bg_color)
     _, mesh_hex = _normalize_color(mesh_color)
 
-    resolved_images = [Path(p) for p in image_paths]
+    if image_paths is None:
+        if stl_ratio == 1.0 or not auto_discover_images or not stl_file.parent.is_dir():
+            resolved_images = []
+        else:
+            resolved_images = discover_sibling_images(stl_file.parent)
+    else:
+        resolved_images = [Path(p) for p in image_paths]
     for p in resolved_images:
         if not p.is_file():
             raise FileNotFoundError(f"Image file not found: {p}")
@@ -547,7 +565,6 @@ def create_exhibit_gif(
     top_h = int(round(height * effective_ratio))
     bottom_h = height - top_h
 
-    stl_file = Path(stl_path)
     if top_h > 0 and not stl_file.is_file():
         raise FileNotFoundError(f"STL file not found: {stl_file}")
 
@@ -718,7 +735,7 @@ def create_exhibit_gifs_from_directory(
     image_palette_colors: int = 192,
 ) -> BatchResult:
     """
-    Recursively scan `root_dir` for .stl files and render an exhibit GIF named `<stl_stem>.gif` for each.
+    Recursively scan `root_dir` for .stl files and render an exhibit GIF named `<stl_stem>_exhibit.gif` for each.
 
     If `output_dir` is None, each GIF is written alongside its source STL.
     If `output_dir` is provided, the relative folder structure under `root_dir` is mirrored inside `output_dir`.
@@ -751,9 +768,9 @@ def create_exhibit_gifs_from_directory(
     for idx, stl_file in enumerate(stl_files, start=1):
         rel_path = stl_file.relative_to(root)
         if resolved_out_dir is None:
-            gif_path = stl_file.with_suffix(".gif")
+            gif_path = default_exhibit_output_path(stl_file)
         else:
-            gif_path = (resolved_out_dir / rel_path).with_suffix(".gif")
+            gif_path = default_exhibit_output_path(resolved_out_dir / rel_path)
 
         if skip_existing and gif_path.exists():
             print(f"[{idx}/{total}] Skipping existing: {gif_path}")
@@ -801,7 +818,7 @@ def create_exhibit_gifs_from_directory(
     return result
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Create rotating turntable exhibit GIFs from a single .stl file, "
@@ -818,8 +835,9 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         nargs="*",
         help=(
-            "Optional static images for the bottom strip. In directory mode, these apply to all STLs; "
-            "if omitted, static images found alongside each STL are used automatically."
+            "Optional static images for the bottom strip. If omitted, static images found in the "
+            "STL's directory are picked up automatically unless --no-images is passed. "
+            "In directory mode, explicit images apply to all STLs."
         ),
     )
     parser.add_argument(
@@ -828,8 +846,8 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=None,
         help=(
-            "Output path: file path in single-STL mode (default: exhibit.gif), or root output directory "
-            "in directory mode (default: save <stl_name>.gif alongside each STL)."
+            "Output path: file path in single-STL mode (default: <stem>_exhibit.gif alongside the STL), "
+            "or root output directory in directory mode (default: save <stem>_exhibit.gif alongside each STL)."
         ),
     )
     parser.add_argument(
@@ -860,9 +878,11 @@ def parse_args() -> argparse.Namespace:
         help="GIF palette slots (16..240) dedicated to bottom images (remainder goes to STL shading)",
     )
     parser.add_argument(
+        "--no-images",
         "--no-auto-images",
+        dest="no_images",
         action="store_true",
-        help="Directory mode: do not automatically pick up sibling images in each STL's folder",
+        help="Ignore sibling images in the STL's directory (do not automatically include them)",
     )
     parser.add_argument(
         "--skip-existing",
@@ -874,18 +894,18 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Directory mode: abort immediately if any STL fails to render",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
 
     if args.target.is_dir():
         batch = create_exhibit_gifs_from_directory(
             root_dir=args.target,
             output_dir=args.output,
             shared_images=args.images,
-            auto_discover_images=not args.no_auto_images,
+            auto_discover_images=not args.no_images,
             skip_existing=args.skip_existing,
             fail_fast=args.fail_fast,
             stl_ratio=args.stl_ratio,
@@ -903,24 +923,31 @@ if __name__ == "__main__":
         print(
             f"Done: {len(batch.succeeded)} created, {len(batch.skipped)} skipped, {len(batch.failed)} failed."
         )
-        if batch.failed:
-            sys.exit(1)
-    else:
-        output_file = args.output if args.output is not None else Path("exhibit.gif")
-        result = create_exhibit_gif(
-            stl_path=args.target,
-            image_paths=args.images,
-            output_path=output_file,
-            stl_ratio=args.stl_ratio,
-            width=args.width,
-            height=args.height,
-            frames=args.frames,
-            fps=args.fps,
-            mesh_color=args.color,
-            bg_color=args.bg_color,
-            elevation_deg=args.elevation,
-            up_axis=args.up_axis,
-            fit_mode=args.fit_mode,
-            image_palette_colors=args.image_palette_colors,
-        )
-        print(f"Saved exhibit GIF to {result}")
+        return 1 if batch.failed else 0
+
+    output_file = args.output if args.output is not None else default_exhibit_output_path(args.target)
+    explicit_images = args.images if args.images else None
+    result = create_exhibit_gif(
+        stl_path=args.target,
+        image_paths=explicit_images,
+        output_path=output_file,
+        stl_ratio=args.stl_ratio,
+        width=args.width,
+        height=args.height,
+        frames=args.frames,
+        fps=args.fps,
+        mesh_color=args.color,
+        bg_color=args.bg_color,
+        elevation_deg=args.elevation,
+        up_axis=args.up_axis,
+        fit_mode=args.fit_mode,
+        image_palette_colors=args.image_palette_colors,
+        auto_discover_images=not args.no_images,
+        warn_if_no_images=False,
+    )
+    print(f"Saved exhibit GIF to {result}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
