@@ -8,6 +8,7 @@ from printguard.core.geodesic import (
     build_selection_geodesic_report,
     compute_falloff_weights,
     compute_geodesic_distances,
+    evaluate_selection_history,
     flood_thin_region,
 )
 from printguard.core.mesh_cache import build_mesh_graph
@@ -236,3 +237,94 @@ def test_crease_telemetry_and_flood_stop_reasons():
     )
     assert len(capped) == 6
     assert cap_stats["stop_cap_reached"] > 0
+
+
+def test_evaluate_selection_history_retroactively_applies_crease_and_spread():
+    """History replay applies Crease Barrier and Spread/Falloff to EVERY selection."""
+    v1, t1, z1 = _make_l_bend_mesh(nx_a=6, nz_b=6, ny=5, step_mm=1.0)
+    v2, t2, z2 = _make_l_bend_mesh(nx_a=6, nz_b=6, ny=5, step_mm=1.0)
+    v2 = v2.copy()
+    v2[:, 1] += 20.0
+    t2 = t2 + len(v1)
+
+    verts = np.vstack([v1, v2])
+    tris = np.vstack([t1, t2])
+    z_all = np.concatenate([z1, z2])
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    thickness = np.full(len(verts), 0.35, dtype=np.float32)
+
+    # First selection on Tab 1 (leg A, vertex 2); Second selection on Tab 2 (leg A, len(v1) + 2)
+    tab1_mask = np.arange(len(verts)) < len(v1)
+    tab2_mask = ~tab1_mask
+    vert_arm_mask = z_all > 0.5
+
+    history = [
+        {"op": "ADD", "vertex": 2, "smart_click": True, "flood_limit": "DANGER"},
+        {"op": "ADD", "vertex": len(v1) + 2, "smart_click": True, "flood_limit": "DANGER"},
+    ]
+
+    # With Crease Barrier OFF, both Tab 1 and Tab 2 flood across their 90-deg bends
+    seeds_open = evaluate_selection_history(
+        graph,
+        thickness,
+        history,
+        spread_mm=4.0,
+        falloff_mm=1.5,
+        crease_stop_enabled=False,
+        crease_angle_deg=45.0,
+    )
+    open_set = set(seeds_open)
+    assert any(v in open_set for v in np.flatnonzero(tab1_mask & vert_arm_mask))
+    assert any(v in open_set for v in np.flatnonzero(tab2_mask & vert_arm_mask))
+
+    # Turning Crease Barrier ON retroactively stops BOTH Selection 1 and Selection 2
+    seeds_creased = evaluate_selection_history(
+        graph,
+        thickness,
+        history,
+        spread_mm=4.0,
+        falloff_mm=1.5,
+        crease_stop_enabled=True,
+        crease_angle_deg=45.0,
+    )
+    creased_set = set(seeds_creased)
+    assert any(v in creased_set for v in np.flatnonzero(tab1_mask & ~vert_arm_mask))
+    assert any(v in creased_set for v in np.flatnonzero(tab2_mask & ~vert_arm_mask))
+    assert not any(v in creased_set for v in np.flatnonzero(tab1_mask & vert_arm_mask))
+    assert not any(v in creased_set for v in np.flatnonzero(tab2_mask & vert_arm_mask))
+
+    # Full spread+falloff geodesic propagation from guarded crease seeds still blocks both arms
+    dists_creased = compute_geodesic_distances(
+        graph,
+        seeds_creased,
+        max_radius_mm=6.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=45.0,
+    )
+    w_creased = compute_falloff_weights(dists_creased, spread_mm=4.0, falloff_mm=2.0)
+    assert float(np.max(w_creased[vert_arm_mask])) == 0.0
+
+    # Turning Crease Barrier back OFF restores BOTH vertical arms
+    seeds_reopen = evaluate_selection_history(
+        graph,
+        thickness,
+        history,
+        spread_mm=4.0,
+        falloff_mm=1.5,
+        crease_stop_enabled=False,
+        crease_angle_deg=45.0,
+    )
+    assert seeds_reopen == seeds_open
+
+    # Non-smart REMOVE replay responds retroactively to spread_mm + falloff_mm changes
+    rem_hist = [
+        {"op": "SEED_SET", "vertices": list(range(len(v1)))},
+        {"op": "REMOVE", "vertex": 2, "smart_click": False, "flood_limit": "DANGER"},
+    ]
+    rem_small = evaluate_selection_history(
+        graph, thickness, rem_hist, spread_mm=0.5, falloff_mm=0.5
+    )
+    rem_large = evaluate_selection_history(
+        graph, thickness, rem_hist, spread_mm=4.0, falloff_mm=2.0
+    )
+    assert len(rem_large) < len(rem_small)

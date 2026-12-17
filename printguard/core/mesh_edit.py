@@ -322,12 +322,46 @@ def remap_region_seeds(seeds: list[int], old_to_new: np.ndarray) -> list[int]:
     return sorted(mapped)
 
 
+def remap_selection_history(
+    history: list[dict[str, object]],
+    old_to_new: np.ndarray,
+) -> list[dict[str, object]]:
+    """Remap click/seed selection history vertex indices through ``old_to_new``."""
+    if not history or old_to_new.shape[0] == 0:
+        return []
+    n_old = int(old_to_new.shape[0])
+    remapped: list[dict[str, object]] = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        op = str(entry.get("op", "")).upper().strip()
+        if op == "SEED_SET":
+            verts = remap_region_seeds(
+                [int(v) for v in entry.get("vertices", ())],  # type: ignore[union-attr]
+                old_to_new,
+            )
+            if verts:
+                remapped.append({"op": "SEED_SET", "vertices": verts})
+        elif op in {"ADD", "REMOVE"}:
+            v = int(entry.get("vertex", -1))  # type: ignore[arg-type]
+            if 0 <= v < n_old:
+                new_v = int(old_to_new[v])
+                if new_v >= 0:
+                    updated = dict(entry)
+                    updated["vertex"] = new_v
+                    remapped.append(updated)
+    return remapped
+
+
 def apply_mesh_arrays_to_object(obj, verts: np.ndarray, tris: np.ndarray) -> None:
     """Replace ``obj.data`` geometry cleanly from ``(verts, tris)`` arrays on main thread."""
     if obj.data.shape_keys is not None:
         obj.shape_key_clear()
 
     mesh = obj.data
+    ca = mesh.color_attributes.get("PG_ThicknessHeatmap")
+    if ca is not None:
+        mesh.color_attributes.remove(ca)
     mesh.clear_geometry()
 
     n_verts = int(verts.shape[0])

@@ -57,10 +57,29 @@ def compute_geodesic_distances(
     seed_set = set(valid_seeds)
     heap: list[tuple[float, int]] = []
     arrival_normals = np.zeros((n_verts, 3), dtype=np.float32)
+    crease_guarded_seeds: set[int] = set()
+    crease_lim_deg = float(crease_angle_deg)
 
     for s in seed_set:
         dists[s] = 0.0
-        arrival_normals[s] = normals[s]
+        an = normals[s]
+        if crease_stop_enabled and bool(is_crease[s]):
+            sx = 0.0
+            sy = 0.0
+            sz = 0.0
+            for ei in range(int(indptr[s]), int(indptr[s + 1])):
+                if float(edge_dih[ei]) >= crease_lim_deg:
+                    continue
+                nbr = int(indices[ei])
+                if nbr in seed_set and not bool(is_crease[nbr]):
+                    sx += float(normals[nbr, 0])
+                    sy += float(normals[nbr, 1])
+                    sz += float(normals[nbr, 2])
+            n_len = float(np.sqrt(sx * sx + sy * sy + sz * sz))
+            if n_len > 1e-4:
+                an = np.array([sx / n_len, sy / n_len, sz / n_len], dtype=np.float32)
+                crease_guarded_seeds.add(s)
+        arrival_normals[s] = an
         heapq.heappush(heap, (0.0, s))
 
     blocked_pairs: set[tuple[int, int]] = set()
@@ -84,7 +103,7 @@ def compute_geodesic_distances(
         if d_u > max_rad:
             break
 
-        u_is_crease = bool(is_crease[u]) and (u not in seed_set)
+        u_is_crease = bool(is_crease[u]) and ((u not in seed_set) or (u in crease_guarded_seeds))
         an_x = float(arrival_normals[u, 0])
         an_y = float(arrival_normals[u, 1])
         an_z = float(arrival_normals[u, 2])
@@ -265,6 +284,136 @@ def flood_thin_region(
         )
 
     return result
+
+
+def evaluate_selection_history(
+    graph: MeshGraph,
+    thickness_mm: np.ndarray | None,
+    history: list[dict[str, Any]],
+    *,
+    spread_mm: float,
+    falloff_mm: float,
+    crease_stop_enabled: bool = False,
+    crease_angle_deg: float = 55.0,
+    danger_mm: float = 0.7,
+    safe_mm: float = 1.1,
+    thicken_threshold_enabled: bool = False,
+    thicken_threshold_mm: float = 0.7,
+    stats_out: dict[str, int] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[int]:
+    """Replay a region's ordered click/seed history under current Selection & Feather rules."""
+    n_verts = graph.verts.shape[0]
+    if n_verts == 0 or not history:
+        if stats_out is not None:
+            stats_out.update(
+                {
+                    "flooded_count": 0,
+                    "stop_thickness_exceeded": 0,
+                    "stop_crease_blocked": 0,
+                    "stop_cap_reached": 0,
+                }
+            )
+        return []
+
+    flood_rad = max(float(spread_mm) * 3.0, 25.0)
+    remove_rad = max(float(spread_mm) + float(falloff_mm), 1.0)
+    safe_scale = float(graph.local_to_mm)
+    agg_stats = {
+        "flooded_count": 0,
+        "stop_thickness_exceeded": 0,
+        "stop_crease_blocked": 0,
+        "stop_cap_reached": 0,
+    }
+
+    def _resolve_thresh(entry: dict[str, Any]) -> float:
+        if thicken_threshold_enabled:
+            return float(thicken_threshold_mm)
+        lim = str(entry.get("flood_limit", "DANGER")).upper().strip()
+        return float(safe_mm) if lim == "SAFE" else float(danger_mm)
+
+    seeds: set[int] = set()
+    for entry in history:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelled("Selection history evaluation cancelled")
+        if not isinstance(entry, dict):
+            continue
+        op = str(entry.get("op", "")).upper().strip()
+
+        if op == "SEED_SET":
+            for raw_v in entry.get("vertices", ()):
+                iv = int(raw_v)
+                if 0 <= iv < n_verts:
+                    seeds.add(iv)
+            continue
+
+        if op not in {"ADD", "REMOVE"}:
+            continue
+
+        v = int(entry.get("vertex", -1))
+        if not (0 <= v < n_verts):
+            continue
+
+        use_smart = bool(entry.get("smart_click", False)) and thickness_mm is not None
+        if op == "ADD":
+            if use_smart:
+                step_stats: dict[str, int] = {}
+                flooded = flood_thin_region(
+                    graph,
+                    v,
+                    thickness_mm,  # type: ignore[arg-type]
+                    threshold_mm=_resolve_thresh(entry),
+                    max_radius_mm=flood_rad,
+                    crease_stop_enabled=bool(crease_stop_enabled),
+                    crease_angle_deg=float(crease_angle_deg),
+                    stats_out=step_stats,
+                )
+                seeds.update(int(x) for x in flooded)
+                for k in agg_stats:
+                    agg_stats[k] += int(step_stats.get(k, 0))
+            else:
+                seeds.add(v)
+        else:
+            if not seeds:
+                continue
+            to_remove: set[int] = {v}
+            if use_smart:
+                flooded = flood_thin_region(
+                    graph,
+                    v,
+                    thickness_mm,  # type: ignore[arg-type]
+                    threshold_mm=_resolve_thresh(entry),
+                    max_radius_mm=flood_rad,
+                    crease_stop_enabled=bool(crease_stop_enabled),
+                    crease_angle_deg=float(crease_angle_deg),
+                )
+                to_remove.update(int(x) for x in flooded)
+
+            if seeds - to_remove:
+                dists = compute_geodesic_distances(
+                    graph,
+                    [v],
+                    max_radius_mm=remove_rad,
+                    crease_stop_enabled=bool(crease_stop_enabled),
+                    crease_angle_deg=float(crease_angle_deg),
+                    cancel_event=cancel_event,
+                )
+                to_remove.update(int(x) for x in np.flatnonzero(dists <= remove_rad).tolist())
+
+            remaining = seeds - to_remove
+            if len(remaining) == len(seeds):
+                ordered_seeds = sorted(seeds)
+                seed_pts = graph.verts[np.array(ordered_seeds, dtype=np.int32)]
+                sq_dists = np.sum((seed_pts - graph.verts[v]) ** 2, axis=1)
+                nearest_idx = int(np.argmin(sq_dists))
+                nearest_mm = float(np.sqrt(sq_dists[nearest_idx])) * safe_scale
+                if nearest_mm <= remove_rad:
+                    remaining.discard(ordered_seeds[nearest_idx])
+            seeds = remaining
+
+    if stats_out is not None:
+        stats_out.update(agg_stats)
+    return sorted(seeds)
 
 
 def build_selection_geodesic_report(

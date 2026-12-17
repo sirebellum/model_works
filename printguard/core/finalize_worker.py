@@ -89,7 +89,7 @@ def main() -> int:
     remesh_time_ms = 0.0
     local_to_mm = max(float(params.get("local_to_mm", 1000.0)), 1e-6)
     voxel_remesh = bool(params.get("voxel_remesh", True))
-    voxel_size_mm = float(params.get("voxel_size_mm", 0.05))
+    voxel_size_mm = float(params.get("voxel_size_mm", 0.025))
     adaptivity = float(params.get("adaptivity", 0.0))
     decimate_ratio = float(params.get("decimate_ratio", 1.0))
 

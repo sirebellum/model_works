@@ -19,7 +19,11 @@ from ..core.thickness import (
     run_analysis_worker,
 )
 from ..core.units import apply_object_scale, scale_object_to_height_mm
-from ..state.properties import apply_region_stack_to_object, get_region_seeds
+from ..state.properties import (
+    apply_region_stack_to_object,
+    get_region_seeds,
+    update_selection_preview_on_object,
+)
 from .async_modal import PG_AsyncModalMixin
 
 
@@ -108,9 +112,14 @@ class PG_OT_analyze_fragility(PG_AsyncModalMixin, Operator):
         if pg_scene.heatmap_mode == "NONE":
             pg_scene.heatmap_mode = "THICKNESS"
         else:
-            apply_region_stack_to_object(
-                obj, scene, refresh_heatmap=True, emit_debug=False, allow_async=True
-            )
+            if any(r.enabled for r in pg_obj.regions):
+                apply_region_stack_to_object(
+                    obj, scene, refresh_heatmap=True, emit_debug=False, allow_async=True
+                )
+            else:
+                update_selection_preview_on_object(
+                    obj, scene, refresh_heatmap=True, allow_async=True
+                )
 
         self.report(
             {"INFO"},
@@ -147,9 +156,14 @@ class PG_OT_analyze_fragility(PG_AsyncModalMixin, Operator):
         if pg_scene.heatmap_mode == "NONE":
             pg_scene.heatmap_mode = "THICKNESS"
         else:
-            apply_region_stack_to_object(
-                obj, scene, refresh_heatmap=True, emit_debug=False, allow_async=False
-            )
+            if any(r.enabled for r in obj.printguard.regions):
+                apply_region_stack_to_object(
+                    obj, scene, refresh_heatmap=True, emit_debug=False, allow_async=False
+                )
+            else:
+                update_selection_preview_on_object(
+                    obj, scene, refresh_heatmap=True, allow_async=False
+                )
 
         self.report(
             {"INFO"},
@@ -213,7 +227,12 @@ class PG_OT_normalize_scale(PG_AsyncModalMixin, Operator):
             return {"CANCELLED"}
         if result is not None:
             commit_analysis_result(obj, scene, result)
-            apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+            if any(r.enabled for r in obj.printguard.regions):
+                apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+            else:
+                update_selection_preview_on_object(
+                    obj, scene, refresh_heatmap=True, allow_async=True
+                )
         else:
             cached_entry = get_mesh_cache().get_valid(obj, scene)
             get_diagnostics_manager().record_scale(
@@ -246,7 +265,10 @@ class PG_OT_normalize_scale(PG_AsyncModalMixin, Operator):
             obj.data.as_pointer(), build_scale_mesh_report(obj, scene, cached_entry)
         )
         if changed and has_seeds:
-            apply_region_stack_to_object(obj, scene, refresh_heatmap=True)
+            if any(r.enabled for r in obj.printguard.regions):
+                apply_region_stack_to_object(obj, scene, refresh_heatmap=True)
+            else:
+                update_selection_preview_on_object(obj, scene, refresh_heatmap=True)
 
         msg = (
             "Applied object scale to mesh and shape keys"
@@ -309,7 +331,10 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         commit_analysis_result(obj, scene, result)
-        apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+        if any(r.enabled for r in obj.printguard.regions):
+            apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+        else:
+            update_selection_preview_on_object(obj, scene, refresh_heatmap=True, allow_async=True)
         self.report({"INFO"}, f"Object height scaled to {payload['new_h']:.2f} mm")
         return {"FINISHED"}
 
@@ -336,7 +361,10 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
                 caution_mm=scene.printguard.caution_mm,
             )
         if obj.printguard.has_analysis or has_seeds:
-            apply_region_stack_to_object(obj, scene, refresh_heatmap=True)
+            if any(r.enabled for r in obj.printguard.regions):
+                apply_region_stack_to_object(obj, scene, refresh_heatmap=True)
+            else:
+                update_selection_preview_on_object(obj, scene, refresh_heatmap=True)
         self.report({"INFO"}, f"Object height scaled to {new_h:.2f} mm")
         return {"FINISHED"}
 

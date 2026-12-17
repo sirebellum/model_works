@@ -33,7 +33,7 @@ PRINTER_PRESETS: dict[str, PrinterPreset] = {
         caution_mm=1.1,
         safe_mm=1.1,
         overhang_angle_deg=45.0,
-        default_voxel_mm=0.05,
+        default_voxel_mm=0.025,
     ),
     "FDM_04": PrinterPreset(
         id="FDM_04",
@@ -42,7 +42,7 @@ PRINTER_PRESETS: dict[str, PrinterPreset] = {
         caution_mm=1.8,
         safe_mm=1.8,
         overhang_angle_deg=50.0,
-        default_voxel_mm=0.10,
+        default_voxel_mm=0.04,
     ),
     "FDM_02": PrinterPreset(
         id="FDM_02",
@@ -51,7 +51,7 @@ PRINTER_PRESETS: dict[str, PrinterPreset] = {
         caution_mm=1.1,
         safe_mm=1.1,
         overhang_angle_deg=50.0,
-        default_voxel_mm=0.06,
+        default_voxel_mm=0.03,
     ),
 }
 

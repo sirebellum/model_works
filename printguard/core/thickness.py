@@ -608,6 +608,8 @@ def compute_heatmap_colors(
     danger_mm: float,
     safe_mm: float,
     num_verts: int | None = None,
+    *,
+    baseline_thickness_mm: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute per-vertex RGBA ``(V, 4)`` float32 colors for viewport display."""
     if num_verts is None:
@@ -624,19 +626,45 @@ def compute_heatmap_colors(
     if num_verts == 0:
         return rgba
 
+    d_lim = max(float(danger_mm), 1e-4)
+    s_lim = max(float(safe_mm), d_lim + 1e-4)
+    caution_span = s_lim - d_lim
+
+    section_t = (
+        baseline_thickness_mm
+        if (baseline_thickness_mm is not None and len(baseline_thickness_mm) == num_verts)
+        else thickness_mm
+    )
+    has_section_t = section_t is not None and len(section_t) == num_verts
+
     if mode == "THICKNESS" and thickness_mm is not None:
-        span = max(float(safe_mm) - float(danger_mm), 1e-4)
-        t = np.clip((thickness_mm - float(danger_mm)) / span, 0.0, 1.0)
-        low = t < 0.5
-        u = np.where(low, t * 2.0, (t - 0.5) * 2.0)
+        t_arr = thickness_mm.astype(np.float32, copy=False)
+        is_danger = t_arr < d_lim
+        is_caution = (t_arr >= d_lim) & (t_arr < s_lim)
 
-        r = np.where(low, 0.92, 0.95 * (1.0 - u) + 0.12 * u)
-        g = np.where(low, 0.12 * (1.0 - u) + 0.78 * u, 0.78 * (1.0 - u) + 0.72 * u)
-        b = np.where(low, 0.10, 0.10 * (1.0 - u) + 0.45 * u)
+        # Graded Danger: deep crimson -> bright orange-red
+        u_d = np.clip(t_arr / d_lim, 0.0, 1.0)
+        d_r = 0.88 * (1.0 - u_d) + 0.98 * u_d
+        d_g = 0.04 * (1.0 - u_d) + 0.28 * u_d
+        d_b = 0.08
 
-        rgba[:, 0] = r
-        rgba[:, 1] = g
-        rgba[:, 2] = b
+        # Graded Caution: warm amber -> bright gold -> yellow-lime
+        u_c = np.clip((t_arr - d_lim) / caution_span, 0.0, 1.0)
+        c_low = u_c < 0.5
+        k_c = np.where(c_low, u_c * 2.0, (u_c - 0.5) * 2.0)
+        c_r = np.where(c_low, 0.98 * (1.0 - k_c) + 0.96 * k_c, 0.96 * (1.0 - k_c) + 0.64 * k_c)
+        c_g = np.where(c_low, 0.54 * (1.0 - k_c) + 0.86 * k_c, 0.86)
+        c_b = np.where(c_low, 0.08 * (1.0 - k_c) + 0.14 * k_c, 0.14 * (1.0 - k_c) + 0.20 * k_c)
+
+        # Graded Safe: bright emerald -> deep cool teal
+        u_s = np.clip((t_arr - s_lim) / max(s_lim, 0.5), 0.0, 1.0)
+        s_r = 0.14 * (1.0 - u_s) + 0.08 * u_s
+        s_g = 0.78 * (1.0 - u_s) + 0.48 * u_s
+        s_b = 0.42 * (1.0 - u_s) + 0.54 * u_s
+
+        rgba[:, 0] = np.where(is_danger, d_r, np.where(is_caution, c_r, s_r))
+        rgba[:, 1] = np.where(is_danger, d_g, np.where(is_caution, c_g, s_g))
+        rgba[:, 2] = np.where(is_danger, d_b, np.where(is_caution, c_b, s_b))
 
     elif mode == "SUPPORT_RISK" and support_risk is not None:
         r_val = np.clip(support_risk, 0.0, 1.0)
@@ -646,11 +674,44 @@ def compute_heatmap_colors(
 
     elif mode == "SELECTION_MASK" and selection_weights is not None:
         w = np.clip(selection_weights, 0.0, 1.0)
-        low = w < 0.5
-        u = np.where(low, w * 2.0, (w - 0.5) * 2.0)
-        rgba[:, 0] = np.where(low, 0.26 * (1.0 - u) + 0.98 * u, 0.98 * (1.0 - u) + 0.10 * u)
-        rgba[:, 1] = np.where(low, 0.28 * (1.0 - u) + 0.62 * u, 0.62 * (1.0 - u) + 0.85 * u)
-        rgba[:, 2] = np.where(low, 0.32 * (1.0 - u) + 0.12 * u, 0.12 * (1.0 - u) + 1.00 * u)
+        if has_section_t:
+            assert section_t is not None
+            st = section_t.astype(np.float32, copy=False)
+            is_danger = st < d_lim
+            is_caution = (st >= d_lim) & (st < s_lim)
+
+            # Danger section: Electric Blue -> Bright Cyan
+            u_d = np.clip(st / d_lim, 0.0, 1.0)
+            sd_r = 0.06 * (1.0 - u_d) + 0.12 * u_d
+            sd_g = 0.56 * (1.0 - u_d) + 0.90 * u_d
+            sd_b = 1.00
+
+            # Caution section: Vivid Orange -> Bright Gold
+            u_c = np.clip((st - d_lim) / caution_span, 0.0, 1.0)
+            sc_r = 0.98
+            sc_g = 0.50 * (1.0 - u_c) + 0.88 * u_c
+            sc_b = 0.10 * (1.0 - u_c) + 0.20 * u_c
+
+            # Safe section: Bright Mint -> Soft Teal
+            u_s = np.clip((st - s_lim) / max(s_lim, 0.5), 0.0, 1.0)
+            ss_r = 0.18 * (1.0 - u_s) + 0.12 * u_s
+            ss_g = 0.84 * (1.0 - u_s) + 0.58 * u_s
+            ss_b = 0.54 * (1.0 - u_s) + 0.50 * u_s
+
+            sec_r = np.where(is_danger, sd_r, np.where(is_caution, sc_r, ss_r))
+            sec_g = np.where(is_danger, sd_g, np.where(is_caution, sc_g, ss_g))
+            sec_b = np.where(is_danger, sd_b, np.where(is_caution, sc_b, ss_b))
+
+            vis_w = np.where(w > 1e-4, np.power(w, 0.70), 0.0).astype(np.float32)
+            rgba[:, 0] = 0.24 * (1.0 - vis_w) + sec_r * vis_w
+            rgba[:, 1] = 0.26 * (1.0 - vis_w) + sec_g * vis_w
+            rgba[:, 2] = 0.30 * (1.0 - vis_w) + sec_b * vis_w
+        else:
+            low = w < 0.5
+            u = np.where(low, w * 2.0, (w - 0.5) * 2.0)
+            rgba[:, 0] = np.where(low, 0.26 * (1.0 - u) + 0.98 * u, 0.98 * (1.0 - u) + 0.10 * u)
+            rgba[:, 1] = np.where(low, 0.28 * (1.0 - u) + 0.62 * u, 0.62 * (1.0 - u) + 0.85 * u)
+            rgba[:, 2] = np.where(low, 0.32 * (1.0 - u) + 0.12 * u, 0.12 * (1.0 - u) + 1.00 * u)
     else:
         rgba[:, :3] = 0.75
 
@@ -678,8 +739,10 @@ def compute_heatmap_colors(
         idx_arr = idx_arr[(idx_arr >= 0) & (idx_arr < num_verts)]
         n_seeds = len(idx_arr)
         if n_seeds > 0:
-            if mode in ("THICKNESS", "SUPPORT_RISK"):
-                # Tint only a few manual pins; let flooded selections show thickness/risk
+            if mode in ("THICKNESS", "SUPPORT_RISK") or (
+                mode == "SELECTION_MASK" and has_section_t
+            ):
+                # Tint only a few manual pins; let flooded selections show thickness/risk grades
                 if n_seeds <= 32:
                     mag = np.array([1.0, 0.15, 0.95], dtype=np.float32)[None, :]
                     rgba[idx_arr, :3] = rgba[idx_arr, :3] * 0.55 + mag * 0.45

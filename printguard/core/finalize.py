@@ -208,7 +208,7 @@ def capture_manifold_snapshot(obj, scene) -> ManifoldSnapshot:
 
     local_to_mm, _ = get_object_local_to_mm(obj, scene)
     pg_scene = getattr(scene, "printguard", None)
-    voxel_mm = float(getattr(pg_scene, "voxel_size_mm", 0.05)) if pg_scene is not None else 0.05
+    voxel_mm = float(getattr(pg_scene, "voxel_size_mm", 0.025)) if pg_scene is not None else 0.025
     return ManifoldSnapshot(
         obj_name=str(obj.name),
         obj_key=obj.data.as_pointer(),
@@ -433,13 +433,28 @@ def _bake_printguard_shape_keys(obj) -> None:
 
     n_verts = len(mesh.vertices)
     if n_verts > 0:
-        if "PrintGuard" in sk.key_blocks:
+        pg_sk = sk.key_blocks.get("PrintGuard")
+        ref_sk = sk.key_blocks.get("Basis") or sk.reference_key
+        if pg_sk is not None:
+            factor = 0.0 if pg_sk.mute else float(np.clip(pg_sk.value, 0.0, 1.0))
+            if factor <= 1e-6 and ref_sk is not None:
+                coords = np.empty(n_verts * 3, dtype=np.float32)
+                ref_sk.data.foreach_get("co", coords)
+                mesh.vertices.foreach_set("co", coords)
+            elif factor < 1.0 - 1e-6 and ref_sk is not None:
+                base_co = np.empty(n_verts * 3, dtype=np.float32)
+                pg_co = np.empty(n_verts * 3, dtype=np.float32)
+                ref_sk.data.foreach_get("co", base_co)
+                pg_sk.data.foreach_get("co", pg_co)
+                blended = base_co + np.float32(factor) * (pg_co - base_co)
+                mesh.vertices.foreach_set("co", blended)
+            else:
+                coords = np.empty(n_verts * 3, dtype=np.float32)
+                pg_sk.data.foreach_get("co", coords)
+                mesh.vertices.foreach_set("co", coords)
+        elif ref_sk is not None:
             coords = np.empty(n_verts * 3, dtype=np.float32)
-            sk.key_blocks["PrintGuard"].data.foreach_get("co", coords)
-            mesh.vertices.foreach_set("co", coords)
-        elif sk.reference_key is not None:
-            coords = np.empty(n_verts * 3, dtype=np.float32)
-            sk.reference_key.data.foreach_get("co", coords)
+            ref_sk.data.foreach_get("co", coords)
             mesh.vertices.foreach_set("co", coords)
 
     for kb in list(sk.key_blocks)[::-1]:
@@ -570,8 +585,8 @@ def capture_finalize_snapshot(
     scene,
     *,
     keep_backup: bool = True,
-    voxel_remesh: bool = True,
-    voxel_size_mm: float = 0.05,
+    voxel_remesh: bool = False,
+    voxel_size_mm: float = 0.025,
     adaptivity: float = 0.0,
     decimate_ratio: float = 1.0,
     export_filepath: str | None = None,
@@ -996,8 +1011,8 @@ def finalize_object(
     obj,
     scene,
     keep_backup: bool = True,
-    voxel_remesh: bool = True,
-    voxel_size_mm: float = 0.05,
+    voxel_remesh: bool = False,
+    voxel_size_mm: float = 0.025,
     adaptivity: float = 0.0,
     decimate_ratio: float = 1.0,
     diag_out: dict[str, Any] | None = None,

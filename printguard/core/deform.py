@@ -20,6 +20,7 @@ from .geodesic import (
     build_selection_geodesic_report,
     compute_falloff_weights,
     compute_geodesic_distances,
+    evaluate_selection_history,
 )
 from .mesh_cache import MeshGraph
 
@@ -30,6 +31,7 @@ DEFAULT_MAX_THICKEN_SLOPE = 0.50
 DEFAULT_TAUBIN_LAMBDA = 0.50
 DEFAULT_TAUBIN_MU = -0.53
 DEFAULT_CORE_SMOOTH_BLEND = 0.08
+CAUTION_TAPER_CURVES = ("SMOOTHSTEP", "LINEAR", "EASE_OUT", "EASE_IN")
 
 AXIS_VECTORS: dict[str, tuple[float, float, float]] = {
     "NEG_Y": (0.0, -1.0, 0.0),
@@ -48,6 +50,7 @@ class RegionParams:
     name: str = "Region"
     enabled: bool = True
     seed_vertices: list[int] = field(default_factory=list)
+    selection_history: list[dict[str, Any]] = field(default_factory=list)
     seed_normal: tuple[float, float, float] = (0.0, 0.0, 1.0)
     spread_mm: float = 3.0
     falloff_mm: float = 1.5
@@ -65,6 +68,74 @@ class RegionParams:
     miter_clamp: float = DEFAULT_MITER_CLAMP
     thicken_threshold_enabled: bool = False
     thicken_threshold_mm: float = 0.7
+    caution_taper_enabled: bool = False
+    caution_taper_curve: str = "SMOOTHSTEP"
+    caution_taper_span: float = 1.0
+    caution_danger_mm: float = 0.7
+    caution_safe_mm: float = 1.1
+
+
+def compute_caution_taper_weights(
+    thickness_mm: np.ndarray,
+    *,
+    danger_mm: float,
+    safe_mm: float,
+    enabled: bool,
+    curve: str = "SMOOTHSTEP",
+    span: float = 1.0,
+) -> tuple[np.ndarray, float]:
+    """Compute ``[0, 1]`` taper weights across the Caution zone (``danger_mm`` to ``safe_mm``).
+
+    Returns ``(weights, taper_end_mm)`` where ``1.0`` applies below ``danger_mm`` and
+    weights roll off smoothly to ``0.0`` at ``taper_end_mm`` inside the Caution band.
+    """
+    n_verts = int(thickness_mm.shape[0])
+    d = max(float(danger_mm), 0.0)
+    s = max(float(safe_mm), d)
+    sp = float(np.clip(span, 0.05, 1.0))
+    taper_end = d + sp * max(s - d, 0.0)
+    if not enabled or n_verts == 0:
+        return np.ones(n_verts, dtype=np.float32), float(s)
+
+    width = taper_end - d
+    if width <= 1e-5:
+        return (thickness_mm < d).astype(np.float32), float(d)
+
+    u = np.clip((thickness_mm - np.float32(d)) / np.float32(width), 0.0, 1.0).astype(np.float32)
+    curve_id = str(curve).upper().strip()
+    if curve_id == "LINEAR":
+        g = 1.0 - u
+    elif curve_id == "EASE_OUT":
+        g = 1.0 - (u * u)
+    elif curve_id == "EASE_IN":
+        one_minus = 1.0 - u
+        g = one_minus * one_minus
+    else:
+        g = 1.0 - (u * u * (3.0 - 2.0 * u))
+
+    g = np.where(thickness_mm <= np.float32(d), np.float32(1.0), g)
+    g = np.where(thickness_mm >= np.float32(taper_end), np.float32(0.0), g)
+    return np.clip(g, 0.0, 1.0).astype(np.float32), float(taper_end)
+
+
+def _apply_caution_floor_taper(
+    thickness_mm: np.ndarray,
+    floor_deficit_mm: np.ndarray,
+    boundary_deficit_mm: float,
+    danger_mm: float,
+    taper_end_mm: float,
+    taper_w: np.ndarray,
+) -> np.ndarray:
+    """Extend Danger-boundary floor deficit smoothly across ``danger_mm..taper_end_mm``."""
+    d_lim = np.float32(max(float(danger_mm), 0.0))
+    end_lim = np.float32(max(float(taper_end_mm), float(d_lim)))
+    b_def = np.float32(max(float(boundary_deficit_mm), 0.0))
+    in_caution = (thickness_mm > d_lim) & (thickness_mm < end_lim)
+    return np.where(
+        thickness_mm <= d_lim,
+        floor_deficit_mm,
+        np.where(in_caution, b_def * taper_w, np.float32(0.0)),
+    ).astype(np.float32)
 
 
 def compute_thickness_eligibility(
@@ -227,6 +298,12 @@ def _smooth_scalar_active(
     active_mask: np.ndarray,
     iterations: int = 4,
     alpha: float = 0.45,
+    *,
+    crease_stop_enabled: bool = False,
+    crease_angle_deg: float = 55.0,
+    vertex_weights: np.ndarray | None = None,
+    edge_mask: np.ndarray | None = None,
+    min_field: np.ndarray | None = None,
 ) -> np.ndarray:
     """Smooth a scalar per-vertex field locally across edges touching ``active_mask``."""
     out = np.asarray(field, dtype=np.float32).copy()
@@ -234,6 +311,10 @@ def _smooth_scalar_active(
     if n_verts == 0 or iterations <= 0 or graph.edge_src.shape[0] == 0 or not np.any(active_mask):
         return out
     e_mask = active_mask[graph.edge_src] | active_mask[graph.indices]
+    if edge_mask is not None:
+        e_mask = e_mask & edge_mask
+    if crease_stop_enabled:
+        e_mask = e_mask & (graph.edge_dihedral_deg < float(crease_angle_deg))
     if not np.any(e_mask):
         return out
     src = graph.edge_src[e_mask]
@@ -244,10 +325,20 @@ def _smooth_scalar_active(
         return out
     safe_deg = np.maximum(deg, 1.0)
     a = float(np.clip(alpha, 0.0, 1.0))
+    if vertex_weights is not None:
+        vw = np.clip(np.asarray(vertex_weights, dtype=np.float32), 0.0, 1.0)
+        step_a = np.where(has, np.float32(a) * vw, np.float32(0.0)).astype(np.float32)
+    else:
+        step_a = None
     for _ in range(int(iterations)):
         nbr = np.bincount(src, weights=out[dst], minlength=n_verts).astype(np.float32)
         mean_v = nbr / safe_deg
-        out = np.where(has, (1.0 - a) * out + a * mean_v, out).astype(np.float32)
+        if step_a is not None:
+            out = ((1.0 - step_a) * out + step_a * mean_v).astype(np.float32)
+        else:
+            out = np.where(has, (1.0 - a) * out + a * mean_v, out).astype(np.float32)
+        if min_field is not None:
+            out = np.maximum(out, min_field).astype(np.float32)
     return out
 
 
@@ -383,7 +474,15 @@ def compute_region_displacement(
         float(params.thicken_threshold_mm),
         bool(params.thicken_threshold_enabled),
     )
-    eff_weights = (weights * elig).astype(np.float32)
+    taper_w, taper_end_mm = compute_caution_taper_weights(
+        thickness_mm,
+        danger_mm=float(params.caution_danger_mm),
+        safe_mm=float(params.caution_safe_mm),
+        enabled=bool(params.caution_taper_enabled),
+        curve=str(params.caution_taper_curve),
+        span=float(params.caution_taper_span),
+    )
+    eff_weights = (weights * elig * taper_w).astype(np.float32)
     if n_verts == 0 or not np.any(eff_weights > 1e-6):
         if metrics_out is not None:
             metrics_out["clamp_activations"] = 0
@@ -392,46 +491,185 @@ def compute_region_displacement(
     safe_scale = max(float(graph.local_to_mm), 1e-6)
     mode = params.thickness_mode
     sel_mask = eff_weights > 1e-4
-    allow_mask = (
-        (thickness_mm < float(params.thicken_threshold_mm))
-        if params.thicken_threshold_enabled
-        else None
+    allow_mask: np.ndarray | None = None
+    if params.thicken_threshold_enabled:
+        allow_mask = thickness_mm < float(params.thicken_threshold_mm)
+    if params.caution_taper_enabled:
+        taper_mask = thickness_mm < float(taper_end_mm)
+        allow_mask = taper_mask if allow_mask is None else (allow_mask & taper_mask)
+
+    smooth_iters = max(int(params.smooth_iterations), 0)
+    eff_max_slope = (
+        DEFAULT_MAX_THICKEN_SLOPE
+        if smooth_iters == 0
+        else max(0.15, DEFAULT_MAX_THICKEN_SLOPE / (1.0 + 0.12 * smooth_iters))
     )
 
     def _apply_envelope_and_c1(raw_mm: np.ndarray, iters_s1: int = 6) -> np.ndarray:
         env = compute_displacement_slope_envelope(
             graph,
             raw_mm,
-            max_slope=DEFAULT_MAX_THICKEN_SLOPE,
+            max_slope=eff_max_slope,
             crease_stop_enabled=bool(params.crease_stop_enabled),
             crease_angle_deg=float(params.crease_angle_deg),
             allow_mask=allow_mask,
             cancel_event=cancel_event,
         )
-        if not np.any(env > raw_mm + 1e-5):
-            return env
-        act = env > 1e-4
-        if allow_mask is not None:
-            act = act & allow_mask
-        s1 = _smooth_scalar_active(graph, env, act, iterations=iters_s1, alpha=0.50)
-        out = _smooth_scalar_active(
-            graph, np.maximum(s1, raw_mm * 0.95), act, iterations=max(2, iters_s1 // 2), alpha=0.45
-        )
+        if np.any(env > raw_mm + 1e-5):
+            act = env > 1e-4
+            if allow_mask is not None:
+                act = act & allow_mask
+            s1 = _smooth_scalar_active(
+                graph,
+                env,
+                act,
+                iterations=iters_s1,
+                alpha=0.50,
+                crease_stop_enabled=bool(params.crease_stop_enabled),
+                crease_angle_deg=float(params.crease_angle_deg),
+            )
+            out = _smooth_scalar_active(
+                graph,
+                np.maximum(s1, raw_mm * 0.95),
+                act,
+                iterations=max(2, iters_s1 // 2),
+                alpha=0.45,
+                crease_stop_enabled=bool(params.crease_stop_enabled),
+                crease_angle_deg=float(params.crease_angle_deg),
+            )
+        else:
+            out = env
+
+        if smooth_iters > 0 and graph.edge_src.shape[0] > 0:
+            src = graph.edge_src
+            dst = graph.indices
+            n_dot = np.sum(graph.normals[src] * graph.normals[dst], axis=1)
+            zero_v = out <= 1e-5
+            if allow_mask is not None:
+                zero_v = zero_v | (~allow_mask)
+            rim_zero_e = (zero_v[src] != zero_v[dst]) & (n_dot < 0.75)
+            valid_e = ~rim_zero_e
+            if params.crease_stop_enabled:
+                valid_e = valid_e & (graph.edge_dihedral_deg < float(params.crease_angle_deg))
+
+            # 1. Transition band: Caution taper + geodesic falloff (0 < eff_weights < 0.98)
+            smooth_w = np.where(
+                (eff_weights > 1e-4) & (eff_weights < 0.98),
+                np.float32(1.0),
+                np.float32(0.0),
+            ).astype(np.float32)
+
+            # 2. Smooth-surface cliff/boundary edges where displacement jumps (> 8% of peak)
+            cliff_zone = np.zeros(n_verts, dtype=bool)
+            max_out = float(np.max(out)) if out.size > 0 else 0.0
+            if max_out > 1e-5:
+                cliff_e = valid_e & (np.abs(out[src] - out[dst]) > (0.08 * max_out))
+                if allow_mask is not None:
+                    cliff_e = cliff_e & (
+                        (allow_mask[src] != allow_mask[dst])
+                        | (eff_weights[src] < 0.98)
+                        | (eff_weights[dst] < 0.98)
+                    )
+                else:
+                    cliff_e = cliff_e & (
+                        (eff_weights[src] < 0.98) | (eff_weights[dst] < 0.98)
+                    )
+                if np.any(cliff_e):
+                    cliff_v = np.zeros(n_verts, dtype=bool)
+                    cliff_v[src[cliff_e]] = True
+                    cliff_v[dst[cliff_e]] = True
+                    if allow_mask is not None:
+                        cliff_v &= allow_mask
+                    cliff_zone |= cliff_v
+                    smooth_w = np.maximum(smooth_w, cliff_v.astype(np.float32))
+                    if smooth_iters >= 3:
+                        hop_weights = (
+                            (0.55,)
+                            if smooth_iters < 8
+                            else ((0.65, 0.30) if smooth_iters < 14 else (0.70, 0.45, 0.20))
+                        )
+                        frontier = cliff_v
+                        for hop_w in hop_weights:
+                            em = valid_e & (frontier[src] | frontier[dst])
+                            nxt = np.zeros(n_verts, dtype=bool)
+                            if np.any(em):
+                                nxt[src[em]] = True
+                                nxt[dst[em]] = True
+                            nxt &= ~frontier
+                            if allow_mask is not None:
+                                nxt &= allow_mask
+                            if not np.any(nxt):
+                                break
+                            cliff_zone |= nxt
+                            smooth_w = np.maximum(
+                                smooth_w, nxt.astype(np.float32) * np.float32(hop_w)
+                            )
+                            frontier = frontier | nxt
+
+            if allow_mask is not None:
+                smooth_w = np.where(allow_mask, smooth_w, np.float32(0.0)).astype(np.float32)
+
+            act_s = smooth_w > 1e-4
+            if np.any(act_s):
+                e_act = valid_e & (act_s[src] | act_s[dst])
+                med_edge = (
+                    float(np.median(graph.edge_lengths_mm[e_act])) if np.any(e_act) else 0.25
+                )
+                density_scale = float(np.clip(0.25 / max(med_edge, 0.05), 1.0, 3.0))
+                n_passes = int(np.clip(round(smooth_iters * 1.5 * density_scale), 1, 48))
+                core_protect = (eff_weights >= 0.98) & (~cliff_zone)
+                core_floor = np.where(
+                    core_protect, raw_mm * np.float32(0.92), np.float32(0.0)
+                ).astype(np.float32)
+                out = _smooth_scalar_active(
+                    graph,
+                    out,
+                    act_s,
+                    iterations=n_passes,
+                    alpha=0.50,
+                    crease_stop_enabled=bool(params.crease_stop_enabled),
+                    crease_angle_deg=float(params.crease_angle_deg),
+                    vertex_weights=smooth_w,
+                    edge_mask=valid_e,
+                    min_field=core_floor,
+                )
+
         if allow_mask is not None:
             out = np.where(allow_mask, out, np.float32(0.0)).astype(np.float32)
         return out
 
+    def _floor_half_disp(target_val: float, *, soft_ramp: bool) -> tuple[np.ndarray, np.ndarray]:
+        deficit = target_val - thickness_mm
+        if soft_ramp:
+            ramp_w = max(min(0.15, DEFAULT_MIN_FLOOR_RAMP_FRAC * target_val), 1e-4)
+
+            def _shape(d_arr: np.ndarray) -> np.ndarray:
+                u = np.clip(d_arr / ramp_w, 0.0, 1.0)
+                return np.where(
+                    d_arr >= ramp_w,
+                    d_arr,
+                    np.where(d_arr > 0.0, ramp_w * (u * u * (2.0 - u)), 0.0),
+                )
+        else:
+
+            def _shape(d_arr: np.ndarray) -> np.ndarray:
+                return np.maximum(0.0, d_arr)
+
+        shaped_def = _shape(deficit)
+        if params.caution_taper_enabled:
+            d_lim = max(float(params.caution_danger_mm), 0.0)
+            b_def = float(_shape(np.array([target_val - d_lim], dtype=np.float32))[0])
+            tapered = _apply_caution_floor_taper(
+                thickness_mm, shaped_def, b_def, d_lim, taper_end_mm, taper_w
+            )
+            raw_mm = (0.5 * tapered * weights * elig).astype(np.float32)
+        else:
+            raw_mm = (0.5 * shaped_def * eff_weights).astype(np.float32)
+        return raw_mm, deficit
+
     if mode == "MIN_FLOOR":
         target = float(params.target_thickness_mm)
-        deficit = target - thickness_mm
-        ramp_w = max(min(0.15, DEFAULT_MIN_FLOOR_RAMP_FRAC * target), 1e-4)
-        u = np.clip(deficit / ramp_w, 0.0, 1.0)
-        eff_deficit = np.where(
-            deficit >= ramp_w,
-            deficit,
-            np.where(deficit > 0.0, ramp_w * (u * u * (2.0 - u)), 0.0),
-        )
-        raw_disp = (0.5 * eff_deficit * eff_weights).astype(np.float32)
+        raw_disp, deficit = _floor_half_disp(target, soft_ramp=True)
         disp_mm = _apply_envelope_and_c1(raw_disp, iters_s1=6)
 
         if metrics_out is not None and np.any(sel_mask):
@@ -455,12 +693,11 @@ def compute_region_displacement(
             metrics_out["additive_requested_delta_mm"] = float(params.delta_thickness_mm)
 
     elif mode == "BACKFACE_WEIGHTED":
-        base_mm = (
-            np.maximum(0.0, (float(params.target_thickness_mm) - thickness_mm) * 0.5)
-            if params.target_thickness_mm > 0.0
-            else np.full(n_verts, float(params.delta_thickness_mm) * 0.5, dtype=np.float32)
-        )
-        raw_base = (base_mm * eff_weights).astype(np.float32)
+        if params.target_thickness_mm > 0.0:
+            raw_base, _ = _floor_half_disp(float(params.target_thickness_mm), soft_ramp=False)
+        else:
+            base_mm = np.full(n_verts, float(params.delta_thickness_mm) * 0.5, dtype=np.float32)
+            raw_base = (base_mm * eff_weights).astype(np.float32)
         env_base = _apply_envelope_and_c1(raw_base, iters_s1=5)
         scores = compute_backface_scores(
             graph.verts,
@@ -514,8 +751,7 @@ def compute_region_displacement(
             )
 
     elif mode == "EDGE_PRESERVING":
-        base_mm = np.maximum(0.0, (float(params.target_thickness_mm) - thickness_mm) * 0.5)
-        raw_base = (base_mm * eff_weights).astype(np.float32)
+        raw_base, _ = _floor_half_disp(float(params.target_thickness_mm), soft_ramp=False)
         env_base = _apply_envelope_and_c1(raw_base, iters_s1=5)
         sharp_deg = float(np.clip(params.sharp_edge_angle_deg, 10.0, 170.0))
         low_deg = 0.55 * sharp_deg
@@ -665,14 +901,16 @@ def taubin_smooth_transition(
     has_nbrs = (deg[:, 0] > 0) & active_band
     safe_deg = np.maximum(deg, 1.0)
 
+    delta = (cur - ref_base).astype(np.float32, copy=True)
     for _ in range(int(iterations)):
         for factor in (float(lam), float(mu)):
-            nbr_sum = np.empty_like(cur)
+            nbr_sum = np.empty_like(delta)
             for c in range(3):
-                nbr_sum[:, c] = np.bincount(src, weights=cur[dst, c], minlength=n_verts)
-            lap = (nbr_sum / safe_deg) - cur
+                nbr_sum[:, c] = np.bincount(src, weights=delta[dst, c], minlength=n_verts)
+            lap = (nbr_sum / safe_deg) - delta
             lap[~has_nbrs] = 0.0
-            cur = cur + (factor * band_w[:, None]) * lap
+            delta = delta + (factor * band_w[:, None]) * lap
+    cur = (ref_base + delta).astype(np.float32)
 
     if metrics_out is not None:
         ledge_after = compute_ledge_jump_mm(graph, ref_base, cur, w)
@@ -756,45 +994,73 @@ def evaluate_region_stack(
             else None
         )
         if precomputed_weights is not None and idx < len(precomputed_weights):
+            eff_seeds = list(reg.seed_vertices)
             w = precomputed_weights[idx]
-        elif reg.seed_vertices:
-            geo_stats: dict[str, Any] = {}
-            dists = compute_geodesic_distances(
-                graph,
-                reg.seed_vertices,
-                max_radius_mm=reg.spread_mm + reg.falloff_mm,
-                crease_stop_enabled=reg.crease_stop_enabled,
-                crease_angle_deg=reg.crease_angle_deg,
-                stats_out=geo_stats,
-                cancel_event=cancel_event,
-            )
-            w = compute_falloff_weights(dists, reg.spread_mm, reg.falloff_mm)
-            if sel_rep is None and diagnostics_out is not None:
-                sel_rep = build_selection_geodesic_report(
+        else:
+            if reg.selection_history:
+                eff_seeds = evaluate_selection_history(
                     graph,
-                    reg.name,
-                    len(reg.seed_vertices),
-                    dists,
-                    w,
-                    spread_mm=reg.spread_mm,
-                    falloff_mm=reg.falloff_mm,
+                    thickness_mm,
+                    reg.selection_history,
+                    spread_mm=float(reg.spread_mm),
+                    falloff_mm=float(reg.falloff_mm),
+                    crease_stop_enabled=bool(reg.crease_stop_enabled),
+                    crease_angle_deg=float(reg.crease_angle_deg),
+                    danger_mm=float(reg.caution_danger_mm),
+                    safe_mm=float(reg.caution_safe_mm),
+                    thicken_threshold_enabled=bool(reg.thicken_threshold_enabled),
+                    thicken_threshold_mm=float(reg.thicken_threshold_mm),
+                    cancel_event=cancel_event,
+                )
+            else:
+                eff_seeds = list(reg.seed_vertices)
+
+            if eff_seeds:
+                geo_stats: dict[str, Any] = {}
+                dists = compute_geodesic_distances(
+                    graph,
+                    eff_seeds,
+                    max_radius_mm=reg.spread_mm + reg.falloff_mm,
                     crease_stop_enabled=reg.crease_stop_enabled,
                     crease_angle_deg=reg.crease_angle_deg,
-                    blocked_edges=int(geo_stats.get("blocked_edges", 0)),
-                    exec_time_ms=float(geo_stats.get("exec_time_ms", 0.0)),
+                    stats_out=geo_stats,
+                    cancel_event=cancel_event,
                 )
-        else:
-            w = np.zeros(n_verts, dtype=np.float32)
+                w = compute_falloff_weights(dists, reg.spread_mm, reg.falloff_mm)
+                if sel_rep is None and diagnostics_out is not None:
+                    sel_rep = build_selection_geodesic_report(
+                        graph,
+                        reg.name,
+                        len(eff_seeds),
+                        dists,
+                        w,
+                        spread_mm=reg.spread_mm,
+                        falloff_mm=reg.falloff_mm,
+                        crease_stop_enabled=reg.crease_stop_enabled,
+                        crease_angle_deg=reg.crease_angle_deg,
+                        blocked_edges=int(geo_stats.get("blocked_edges", 0)),
+                        exec_time_ms=float(geo_stats.get("exec_time_ms", 0.0)),
+                    )
+            else:
+                w = np.zeros(n_verts, dtype=np.float32)
 
         elig = compute_thickness_eligibility(
             thickness_mm,
             float(reg.thicken_threshold_mm),
             bool(reg.thicken_threshold_enabled),
         )
-        gated_w = (w * elig).astype(np.float32)
+        taper_w, _ = compute_caution_taper_weights(
+            thickness_mm,
+            danger_mm=float(reg.caution_danger_mm),
+            safe_mm=float(reg.caution_safe_mm),
+            enabled=bool(reg.caution_taper_enabled),
+            curve=str(reg.caution_taper_curve),
+            span=float(reg.caution_taper_span),
+        )
+        gated_w = (w * elig * taper_w).astype(np.float32)
         per_region_weights.append(gated_w)
 
-        if not reg.enabled or not reg.seed_vertices or not np.any(gated_w > 1e-6):
+        if not reg.enabled or not eff_seeds or not np.any(gated_w > 1e-6):
             elapsed_reg = (time.perf_counter() - t_reg_0) * 1000.0
             region_records.append(
                 (reg, gated_w, np.zeros((n_verts, 3), dtype=np.float32), {}, elapsed_reg, sel_rep)
@@ -1002,7 +1268,9 @@ def evaluate_region_stack(
             np.sum(np.linalg.norm(deformed - base_verts, axis=1) * safe_scale > 1e-5)
         )
         overlapping = int(np.sum(active_region_hits >= 2))
-        enabled_cnt = sum(1 for r in regions if r.enabled and r.seed_vertices)
+        enabled_cnt = sum(
+            1 for r in regions if r.enabled and (r.seed_vertices or r.selection_history)
+        )
         diagnostics_out["stack_report"] = StackSummaryReport(
             enabled_region_count=enabled_cnt,
             total_region_count=len(regions),

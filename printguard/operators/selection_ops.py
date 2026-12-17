@@ -16,9 +16,18 @@ from ..core.mesh_edit import (
     DeleteHighlightedPayload,
     apply_mesh_arrays_to_object,
     remap_region_seeds,
+    remap_selection_history,
     run_delete_highlighted_worker,
 )
-from ..core.picking import PickResult, pick_seed_from_ray, pick_seed_from_world_ray
+from ..core.picking import (
+    PickResult,
+    ThresholdPickResult,
+    pick_seed_from_ray,
+    pick_seed_from_world_ray,
+    pick_threshold_from_ray,
+    pick_threshold_from_world_ray,
+    sample_thickness_from_world_ray,
+)
 from ..core.thickness import (
     analyze_blender_object,
     capture_analysis_snapshot,
@@ -31,10 +40,30 @@ from ..state.properties import (
     _sync_object_analysis_stats,
     apply_region_stack_to_object,
     cancel_pending_stack_request,
+    clear_deferred_edits_flag,
+    clear_selection_highlight_on_object,
     get_region_seeds,
+    get_region_selection_history,
+    is_pick_mode_active,
+    is_pick_modifier_deferred,
+    is_threshold_pick_mode_active,
+    is_threshold_pick_stop_requested,
+    pause_model_edits_for_picking,
+    request_stop_threshold_pick_mode,
+    resume_model_edits_after_picking,
+    set_active_region_index_silent,
+    set_pick_mode_active,
+    set_pick_modifier_deferred,
     set_region_seeds,
+    set_region_selection_history,
+    set_threshold_pick_mode_active,
+    update_selection_preview_on_object,
 )
-from ..viewport.overlay import get_ghost_manager, tag_viewports_redraw
+from ..viewport.overlay import (
+    get_ghost_manager,
+    tag_viewports_redraw,
+    update_heatmap_overlay,
+)
 from .async_modal import PG_AsyncModalMixin
 
 __all__ = [
@@ -43,35 +72,58 @@ __all__ = [
     "PG_OT_delete_highlighted",
     "PG_OT_invert_selection",
     "PG_OT_pick_region",
+    "PG_OT_pick_threshold",
     "PickResult",
+    "ThresholdPickResult",
     "is_pick_mode_active",
+    "is_threshold_pick_mode_active",
     "pick_seed_from_ray",
     "pick_seed_from_world_ray",
+    "pick_threshold_from_ray",
+    "pick_threshold_from_world_ray",
     "request_stop_pick_mode",
     "reset_pick_mode_state",
+    "sample_thickness_from_world_ray",
 ]
 
-_PICK_MODE_ACTIVE: bool = False
 _PICK_STOP_REQUESTED: bool = False
+_PICK_RESUME_HANDLED: bool = False
+_MODIFIER_KEY_EVENTS = {"LEFT_SHIFT", "RIGHT_SHIFT", "LEFT_ALT", "RIGHT_ALT"}
 
 
-def is_pick_mode_active() -> bool:
-    """Return True while interactive Pick Region modal mode is active."""
-    return _PICK_MODE_ACTIVE
+def _is_pick_modifier_held(event) -> bool:
+    """Return True if Shift or Alt is currently held according to ``event``."""
+    ev_type = getattr(event, "type", "")
+    ev_val = getattr(event, "value", "")
+    shift = bool(getattr(event, "shift", False))
+    alt = bool(getattr(event, "alt", False))
+    if ev_type in {"LEFT_SHIFT", "RIGHT_SHIFT"}:
+        if ev_val == "PRESS":
+            shift = True
+        elif ev_val == "RELEASE":
+            shift = False
+    elif ev_type in {"LEFT_ALT", "RIGHT_ALT"}:
+        if ev_val == "PRESS":
+            alt = True
+        elif ev_val == "RELEASE":
+            alt = False
+    return bool(shift or alt)
 
 
 def request_stop_pick_mode() -> None:
     """Signal an active Pick Region modal operator to exit cleanly."""
     global _PICK_STOP_REQUESTED
-    if _PICK_MODE_ACTIVE:
+    if is_pick_mode_active():
         _PICK_STOP_REQUESTED = True
 
 
 def reset_pick_mode_state() -> None:
-    """Reset module-level Pick Region state (called on unregister/cleanup)."""
-    global _PICK_MODE_ACTIVE, _PICK_STOP_REQUESTED
-    _PICK_MODE_ACTIVE = False
+    """Reset module-level Pick Region and Pick Threshold state (called on cleanup)."""
+    global _PICK_STOP_REQUESTED, _PICK_RESUME_HANDLED
+    set_pick_mode_active(False)
+    set_threshold_pick_mode_active(False)
     _PICK_STOP_REQUESTED = False
+    _PICK_RESUME_HANDLED = False
 
 
 def _point_in_region(region, mouse_x: int, mouse_y: int) -> bool:
@@ -141,66 +193,22 @@ def _active_mesh_object(context):
     return obj
 
 
-class PG_OT_pick_region(Operator):
-    """Click on the mesh in the 3D Viewport to pick or edit reinforcement seed points"""
+class _ModalPickBase:
+    """Shared viewport cursor, status bar, and background analysis prep for modal pickers."""
 
-    bl_idname = "printguard.pick_region"
-    bl_label = "Pick Region on Model"
-    bl_options = {"REGISTER", "UNDO"}
+    _modal_cursor: str = "CROSSHAIR"
+    _prep_job_title: str = "Preparing Pick Analysis"
 
-    @classmethod
-    def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
-        area = getattr(context, "area", None)
-        return (
-            obj is not None
-            and len(obj.data.vertices) > 0
-            and not bpy.app.background
-            and area is not None
-            and area.type == "VIEW_3D"
-        )
-
-    def invoke(self, context, event):
-        global _PICK_MODE_ACTIVE, _PICK_STOP_REQUESTED
-        obj = _active_mesh_object(context)
-        scene = getattr(context, "scene", None)
-        wm = getattr(context, "window_manager", None)
-        if obj is None or scene is None or wm is None:
-            return {"CANCELLED"}
-
-        # Toggle OFF cleanly if user clicks the N-Panel button while Pick mode is active
-        if _PICK_MODE_ACTIVE:
-            _PICK_STOP_REQUESTED = True
-            _PICK_MODE_ACTIVE = False
-            window = getattr(context, "window", None)
-            if window is not None:
-                window.cursor_modal_restore()
-            self._set_header_msg(context, None)
-            tag_viewports_redraw()
-            return {"FINISHED"}
-
+    def _init_modal_state(self, obj, scene) -> None:
         self._prep_job: BackgroundJob | None = None
         self._prep_timer = None
         self._prep_obj_name: str = obj.name
+        self._pick_obj_name: str = obj.name
+        self._pick_scene_name: str = scene.name
         self._prep_progress_open: bool = False
-        self._cursor_is_crosshair: bool = False
+        self._cursor_active: bool = False
         self._stop_timer = None
-
-        _PICK_MODE_ACTIVE = True
-        _PICK_STOP_REQUESTED = False
-
-        entry = get_mesh_cache().get_valid(obj, scene)
-        if entry is None or entry.thickness_mm is None:
-            if not self._start_prep_job(context, obj, scene):
-                return {"CANCELLED"}
-            return {"RUNNING_MODAL"}
-
-        self._stop_timer = wm.event_timer_add(0.1, window=getattr(context, "window", None))
-        self._update_cursor_for_mouse(context, event)
-        self._update_header(context)
-        wm.modal_handler_add(self)
-        tag_viewports_redraw()
-        return {"RUNNING_MODAL"}
+        self._modal_added: bool = False
 
     def _start_prep_job(self, context, obj, scene) -> bool:
         """Start background analysis prep job; return False if busy."""
@@ -209,7 +217,6 @@ class PG_OT_pick_region(Operator):
             return False
         pg_scene = scene.printguard
         if get_job_registry().has_active_modal():
-            reset_pick_mode_state()
             self.report({"WARNING"}, "PrintGuard is already running a background calculation")
             return False
         snapshot = capture_analysis_snapshot(
@@ -222,43 +229,48 @@ class PG_OT_pick_region(Operator):
             caution_mm=pg_scene.caution_mm,
         )
         job = BackgroundJob(
-            "Preparing Pick Analysis",
+            self._prep_job_title,
             lambda pcb, cev: run_analysis_worker(snapshot, progress_cb=pcb, cancel_event=cev),
         )
         if not get_job_registry().try_acquire_modal(job):
-            reset_pick_mode_state()
             self.report({"WARNING"}, "PrintGuard is already running a background calculation")
             return False
         self._prep_obj_name = obj.name
         self._prep_job = job
-        self._prep_timer = wm.event_timer_add(0.05, window=getattr(context, "window", None))
-        wm.progress_begin(0, 100)
-        self._prep_progress_open = True
-        self._set_crosshair_cursor(context, False)
-        self._set_header_msg(context, "PrintGuard: Analyzing mesh for picking... 0% (Esc)")
-        wm.modal_handler_add(self)
-        job.start()
-        tag_viewports_redraw()
+        try:
+            self._prep_timer = wm.event_timer_add(0.05, window=getattr(context, "window", None))
+            wm.progress_begin(0, 100)
+            self._prep_progress_open = True
+            self._set_modal_cursor(context, False)
+            self._set_header_msg(context, "PrintGuard: Analyzing mesh for picking... 0% (Esc)")
+            if not self._modal_added:
+                wm.modal_handler_add(self)
+                self._modal_added = True
+            job.start()
+            tag_viewports_redraw()
+        except Exception:
+            self._cleanup_prep(context)
+            raise
         return True
 
-    def _set_crosshair_cursor(self, context, enabled: bool) -> None:
+    def _set_modal_cursor(self, context, enabled: bool) -> None:
         window = getattr(context, "window", None)
         if window is None:
             return
-        if enabled and not self._cursor_is_crosshair:
-            window.cursor_modal_set("CROSSHAIR")
-            self._cursor_is_crosshair = True
-        elif not enabled and self._cursor_is_crosshair:
+        if enabled and not self._cursor_active:
+            window.cursor_modal_set(self._modal_cursor)
+            self._cursor_active = True
+        elif not enabled and self._cursor_active:
             window.cursor_modal_restore()
-            self._cursor_is_crosshair = False
+            self._cursor_active = False
 
     def _update_cursor_for_mouse(self, context, event) -> bool:
-        """Set crosshair only when hovering the 3D viewport canvas; return True if over canvas."""
+        """Set modal cursor only when hovering the 3D viewport canvas."""
         _, win_reg, _ = _find_3d_window_region_under_mouse(
             context, int(event.mouse_x), int(event.mouse_y)
         )
         over_canvas = win_reg is not None
-        self._set_crosshair_cursor(context, over_canvas)
+        self._set_modal_cursor(context, over_canvas)
         return over_canvas
 
     def _set_header_msg(self, context, msg: str | None) -> None:
@@ -268,17 +280,6 @@ class PG_OT_pick_region(Operator):
         workspace = getattr(context, "workspace", None)
         if workspace is not None:
             workspace.status_text_set(msg)
-
-    def _update_header(self, context) -> None:
-        scene = getattr(context, "scene", None)
-        if scene is None:
-            return
-        flood_state = "ON" if scene.printguard.smart_click_flood else "OFF"
-        msg = (
-            f"PrintGuard Pick: LMB=New | Shift+LMB=Add | Alt+LMB=Remove | "
-            f"F=SmartFlood({flood_state}) | RMB/Enter/Esc=Done"
-        )
-        self._set_header_msg(context, msg)
 
     def _cleanup_prep(self, context) -> None:
         wm = getattr(context, "window_manager", None)
@@ -298,10 +299,7 @@ class PG_OT_pick_region(Operator):
             get_job_registry().release_modal(self._prep_job)
             self._prep_job = None
 
-    def _finish(self, context) -> None:
-        if getattr(self, "_prep_job", None) is not None:
-            self._prep_job.cancel()
-        self._cleanup_prep(context)
+    def _remove_stop_timer(self, context) -> None:
         wm = getattr(context, "window_manager", None)
         if wm is not None and getattr(self, "_stop_timer", None) is not None:
             try:
@@ -309,12 +307,187 @@ class PG_OT_pick_region(Operator):
             except Exception:
                 pass
             self._stop_timer = None
-        self._set_crosshair_cursor(context, False)
+
+    def _handle_prep_modal(self, context, event):
+        """Drive background analysis prep job during Phase 1."""
+        if event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
+            self._prep_job.cancel()
+            self._finish(context)
+            self.report({"INFO"}, "Analysis cancelled")
+            return {"CANCELLED"}
+        if event.type != "TIMER":
+            return {"PASS_THROUGH"}
+
+        prog, status = self._prep_job.get_state()
+        pct = int(round(prog * 100.0))
+        wm = getattr(context, "window_manager", None)
+        if wm is not None and self._prep_progress_open:
+            wm.progress_update(pct)
+        if not self._prep_job.is_done():
+            self._set_header_msg(context, f"PrintGuard: {status} ({pct}%) — Esc to cancel")
+            tag_viewports_redraw()
+            return {"RUNNING_MODAL"}
+
+        job = self._prep_job
+        self._cleanup_prep(context)
+        if job.is_cancelled:
+            self._finish(context)
+            return {"CANCELLED"}
+        if job.error is not None:
+            self._finish(context)
+            self.report({"ERROR"}, f"Analysis failed: {job.error}")
+            return {"CANCELLED"}
+
+        obj = bpy.data.objects.get(self._prep_obj_name) or _active_mesh_object(context)
+        scene = getattr(context, "scene", None)
+        if obj is None or scene is None:
+            self._finish(context)
+            return {"CANCELLED"}
+        commit_analysis_result(obj, scene, job.result)
+        if scene.printguard.show_highlighting and scene.printguard.heatmap_mode != "NONE":
+            _mark_self_geometry_update(obj.data.as_pointer())
+            update_heatmap_overlay(obj, scene)
+        if wm is not None and self._stop_timer is None:
+            self._stop_timer = wm.event_timer_add(0.1, window=getattr(context, "window", None))
+        self._update_cursor_for_mouse(context, event)
+        self._update_header(context)
+        tag_viewports_redraw()
+        return {"RUNNING_MODAL"}
+
+
+class PG_OT_pick_region(_ModalPickBase, Operator):
+    """Click on the mesh in the 3D Viewport to pick or edit reinforcement seed points"""
+
+    bl_idname = "printguard.pick_region"
+    bl_label = "Pick Region on Model"
+    bl_options = {"REGISTER", "UNDO"}
+    _modal_cursor = "CROSSHAIR"
+    _prep_job_title = "Preparing Pick Analysis"
+
+    @classmethod
+    def poll(cls, context) -> bool:
+        obj = _active_mesh_object(context)
+        area = getattr(context, "area", None)
+        return (
+            obj is not None
+            and len(obj.data.vertices) > 0
+            and not bpy.app.background
+            and area is not None
+            and area.type == "VIEW_3D"
+        )
+
+    def invoke(self, context, event):
+        global _PICK_STOP_REQUESTED, _PICK_RESUME_HANDLED
+        obj = _active_mesh_object(context)
+        scene = getattr(context, "scene", None)
+        wm = getattr(context, "window_manager", None)
+        if obj is None or scene is None or wm is None:
+            return {"CANCELLED"}
+
+        # Toggle OFF cleanly if user clicks the N-Panel button while Pick mode is active
+        if is_pick_mode_active():
+            _PICK_STOP_REQUESTED = True
+            _PICK_RESUME_HANDLED = True
+            set_pick_mode_active(False)
+            window = getattr(context, "window", None)
+            if window is not None:
+                window.cursor_modal_restore()
+            self._set_header_msg(context, None)
+            resume_model_edits_after_picking(obj, scene, allow_async=True)
+            tag_viewports_redraw()
+            return {"FINISHED"}
+
+        request_stop_threshold_pick_mode()
+        self._init_modal_state(obj, scene)
+
+        set_pick_mode_active(True)
+        _PICK_STOP_REQUESTED = False
+        _PICK_RESUME_HANDLED = False
+        if _is_pick_modifier_held(event):
+            set_pick_modifier_deferred(True)
+            pause_model_edits_for_picking(obj, scene)
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        if entry is None or entry.thickness_mm is None:
+            if not self._start_prep_job(context, obj, scene):
+                reset_pick_mode_state()
+                return {"CANCELLED"}
+            return {"RUNNING_MODAL"}
+
+        self._stop_timer = wm.event_timer_add(0.1, window=getattr(context, "window", None))
+        self._update_cursor_for_mouse(context, event)
+        self._update_header(context)
+        if not self._modal_added:
+            wm.modal_handler_add(self)
+            self._modal_added = True
+        tag_viewports_redraw()
+        return {"RUNNING_MODAL"}
+
+    def _sync_modifier_deferral(self, context, event) -> None:
+        held = _is_pick_modifier_held(event)
+        if held == is_pick_modifier_deferred():
+            return
+        set_pick_modifier_deferred(held)
+        obj = (
+            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
+            or _active_mesh_object(context)
+        )
+        scene = (
+            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
+            or getattr(context, "scene", None)
+        )
+        if obj is not None and scene is not None:
+            if held:
+                pause_model_edits_for_picking(obj, scene)
+            else:
+                resume_model_edits_after_picking(obj, scene, allow_async=True)
+        self._update_header(context)
+        tag_viewports_redraw()
+
+    def _update_header(self, context) -> None:
+        scene = getattr(context, "scene", None)
+        if scene is None:
+            return
+        pg_scene = scene.printguard
+        if pg_scene.smart_click_flood:
+            lim_lbl = (
+                "Safe"
+                if str(getattr(pg_scene, "smart_click_limit", "DANGER")) == "SAFE"
+                else "Danger"
+            )
+            flood_state = lim_lbl
+        else:
+            flood_state = "OFF"
+        edits_state = " [Edits Hidden]" if is_pick_modifier_deferred() else ""
+        msg = (
+            f"PrintGuard Pick: LMB=New | Shift+LMB=Add (Hides Edits) | "
+            f"Alt+LMB=Remove (Hides Edits) | F=SmartFlood({flood_state}) | "
+            f"T=FloodLimit | RMB/Enter/Esc=Done{edits_state}"
+        )
+        self._set_header_msg(context, msg)
+
+    def _finish(self, context) -> None:
+        if getattr(self, "_prep_job", None) is not None:
+            self._prep_job.cancel()
+        self._cleanup_prep(context)
+        self._remove_stop_timer(context)
+        self._set_modal_cursor(context, False)
         window = getattr(context, "window", None)
         if window is not None:
             window.cursor_modal_restore()
+        already_handled = _PICK_RESUME_HANDLED
         reset_pick_mode_state()
         self._set_header_msg(context, None)
+        target_obj = (
+            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
+            or _active_mesh_object(context)
+        )
+        target_scene = (
+            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
+            or getattr(context, "scene", None)
+        )
+        if not already_handled and target_obj is not None and target_scene is not None:
+            resume_model_edits_after_picking(target_obj, target_scene, allow_async=True)
         tag_viewports_redraw()
 
     def cancel(self, context) -> None:
@@ -327,49 +500,11 @@ class PG_OT_pick_region(Operator):
 
         # Phase 1: if initial analysis is running in background, keep UI responsive until ready
         if self._prep_job is not None:
-            if event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
-                self._prep_job.cancel()
-                self._finish(context)
-                self.report({"INFO"}, "Pick Region analysis cancelled")
-                return {"CANCELLED"}
-            if event.type == "TIMER":
-                prog, status = self._prep_job.get_state()
-                pct = int(round(prog * 100.0))
-                wm = getattr(context, "window_manager", None)
-                if wm is not None and self._prep_progress_open:
-                    wm.progress_update(pct)
-                if not self._prep_job.is_done():
-                    self._set_header_msg(
-                        context, f"PrintGuard: {status} ({pct}%) — Esc to cancel"
-                    )
-                    tag_viewports_redraw()
-                    return {"RUNNING_MODAL"}
+            return self._handle_prep_modal(context, event)
 
-                job = self._prep_job
-                self._cleanup_prep(context)
-                if job.is_cancelled:
-                    self._finish(context)
-                    return {"CANCELLED"}
-                if job.error is not None:
-                    self._finish(context)
-                    self.report({"ERROR"}, f"Analysis failed: {job.error}")
-                    return {"CANCELLED"}
+        self._sync_modifier_deferral(context, event)
 
-                obj = bpy.data.objects.get(self._prep_obj_name) or _active_mesh_object(context)
-                scene = getattr(context, "scene", None)
-                if obj is None or scene is None:
-                    self._finish(context)
-                    return {"CANCELLED"}
-                commit_analysis_result(obj, scene, job.result)
-                wm = getattr(context, "window_manager", None)
-                if wm is not None and self._stop_timer is None:
-                    self._stop_timer = wm.event_timer_add(
-                        0.1, window=getattr(context, "window", None)
-                    )
-                self._update_cursor_for_mouse(context, event)
-                self._update_header(context)
-                tag_viewports_redraw()
-                return {"RUNNING_MODAL"}
+        if event.type in _MODIFIER_KEY_EVENTS:
             return {"PASS_THROUGH"}
 
         if event.type == "TIMER":
@@ -389,6 +524,16 @@ class PG_OT_pick_region(Operator):
                 self._update_header(context)
             return {"RUNNING_MODAL"}
 
+        if event.type == "T" and event.value == "PRESS":
+            scene = getattr(context, "scene", None)
+            if scene is not None:
+                pg_scene = scene.printguard
+                pg_scene.smart_click_limit = (
+                    "SAFE" if pg_scene.smart_click_limit == "DANGER" else "DANGER"
+                )
+                self._update_header(context)
+            return {"RUNNING_MODAL"}
+
         if event.type == "MOUSEMOVE":
             self._update_cursor_for_mouse(context, event)
             return {"PASS_THROUGH"}
@@ -404,7 +549,7 @@ class PG_OT_pick_region(Operator):
             scene = getattr(context, "scene", None)
             if win_reg is None or rv3d is None or obj is None or scene is None:
                 # Pointer is over N-Panel / Header / another area: let normal UI click through
-                self._set_crosshair_cursor(context, False)
+                self._set_modal_cursor(context, False)
                 return {"PASS_THROUGH"}
 
             # Never run a synchronous BVH/thickness build inside a click if cache became stale
@@ -438,8 +583,184 @@ class PG_OT_pick_region(Operator):
             context, int(event.mouse_x), int(event.mouse_y)
         )
         if win_reg is None:
-            self._set_crosshair_cursor(context, False)
+            self._set_modal_cursor(context, False)
             return {"PASS_THROUGH"}
+
+        return {"RUNNING_MODAL"}
+
+
+class PG_OT_pick_threshold(_ModalPickBase, Operator):
+    """Click on the model to sample wall thickness for Only Thicken Below"""
+
+    bl_idname = "printguard.pick_threshold"
+    bl_label = "Pick Max Thickness"
+    bl_description = "Click on the model to sample wall thickness for Only Thicken Below"
+    bl_options = {"REGISTER", "UNDO"}
+    _modal_cursor = "EYEDROPPER"
+    _prep_job_title = "Analyzing Threshold Sample"
+
+    @classmethod
+    def poll(cls, context) -> bool:
+        obj = _active_mesh_object(context)
+        if obj is None or len(obj.data.vertices) == 0:
+            return False
+        pg = obj.printguard
+        return 0 <= pg.active_region_index < len(pg.regions)
+
+    def invoke(self, context, event):
+        if is_threshold_pick_mode_active():
+            request_stop_threshold_pick_mode()
+            return {"CANCELLED"}
+        if is_pick_mode_active():
+            request_stop_pick_mode()
+        if bpy.app.background:
+            return {"CANCELLED"}
+
+        obj = _active_mesh_object(context)
+        scene = getattr(context, "scene", None)
+        wm = getattr(context, "window_manager", None)
+        if obj is None or scene is None or wm is None:
+            return {"CANCELLED"}
+
+        pg_obj = obj.printguard
+        idx = int(pg_obj.active_region_index)
+        if not (0 <= idx < len(pg_obj.regions)):
+            return {"CANCELLED"}
+
+        set_threshold_pick_mode_active(True)
+        reg = pg_obj.regions[idx]
+        if not reg.thicken_threshold_enabled:
+            reg.thicken_threshold_enabled = True
+
+        self._init_modal_state(obj, scene)
+        self._region_idx = idx
+        self._hover_mm: float | None = None
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        if entry is None or entry.thickness_mm is None:
+            if not self._start_prep_job(context, obj, scene):
+                set_threshold_pick_mode_active(False)
+                return {"CANCELLED"}
+            return {"RUNNING_MODAL"}
+
+        self._stop_timer = wm.event_timer_add(0.1, window=getattr(context, "window", None))
+        self._update_cursor_for_mouse(context, event)
+        self._update_header(context)
+        if not self._modal_added:
+            wm.modal_handler_add(self)
+            self._modal_added = True
+        tag_viewports_redraw()
+        return {"RUNNING_MODAL"}
+
+    def _update_header(self, context) -> None:
+        hover = getattr(self, "_hover_mm", None)
+        hover_txt = f" [Hover: {hover:.2f} mm]" if hover is not None else ""
+        msg = (
+            "PrintGuard Max Thickness Picker: LMB on model=Fill Max (mm) | "
+            f"RMB/Esc=Cancel (or type value directly){hover_txt}"
+        )
+        self._set_header_msg(context, msg)
+
+    def _finish(self, context) -> None:
+        if getattr(self, "_prep_job", None) is not None:
+            self._prep_job.cancel()
+        self._cleanup_prep(context)
+        self._remove_stop_timer(context)
+        self._set_modal_cursor(context, False)
+        window = getattr(context, "window", None)
+        if window is not None:
+            window.cursor_modal_restore()
+        set_threshold_pick_mode_active(False)
+        self._set_header_msg(context, None)
+        tag_viewports_redraw()
+
+    def cancel(self, context) -> None:
+        self._finish(context)
+
+    def modal(self, context, event):
+        if is_threshold_pick_stop_requested():
+            self._finish(context)
+            return {"CANCELLED"}
+
+        if self._prep_job is not None:
+            return self._handle_prep_modal(context, event)
+
+        obj = (
+            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
+            or _active_mesh_object(context)
+        )
+        scene = (
+            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
+            or getattr(context, "scene", None)
+        )
+
+        if event.type == "TIMER":
+            if obj is None or scene is None:
+                self._finish(context)
+                return {"CANCELLED"}
+            pg_obj = obj.printguard
+            if not (0 <= self._region_idx < len(pg_obj.regions)):
+                self._finish(context)
+                return {"CANCELLED"}
+            if not pg_obj.regions[self._region_idx].thicken_threshold_enabled:
+                self._finish(context)
+                return {"CANCELLED"}
+            return {"PASS_THROUGH"}
+
+        if event.type in {"RIGHTMOUSE", "ESC"} and event.value == "PRESS":
+            self._finish(context)
+            return {"CANCELLED"}
+
+        _, win_reg, rv3d = _find_3d_window_region_under_mouse(
+            context, int(event.mouse_x), int(event.mouse_y)
+        )
+        if win_reg is None or rv3d is None or obj is None or scene is None:
+            self._set_modal_cursor(context, False)
+            if self._hover_mm is not None:
+                self._hover_mm = None
+                self._update_header(context)
+            return {"PASS_THROUGH"}
+
+        if event.type == "MOUSEMOVE":
+            self._set_modal_cursor(context, True)
+            coord = (event.mouse_x - win_reg.x, event.mouse_y - win_reg.y)
+            ray_origin_w = view3d_utils.region_2d_to_origin_3d(win_reg, rv3d, coord)
+            ray_dir_w = view3d_utils.region_2d_to_vector_3d(win_reg, rv3d, coord)
+            sample = sample_thickness_from_world_ray(obj, scene, ray_origin_w, ray_dir_w)
+            self._hover_mm = sample[1] if sample is not None else None
+            self._update_header(context)
+            return {"PASS_THROUGH"}
+
+        if event.type in _NAV_EVENTS:
+            return {"PASS_THROUGH"}
+
+        if event.type == "LEFTMOUSE" and event.value == "PRESS":
+            cur_entry = get_mesh_cache().get_valid(obj, scene)
+            if cur_entry is None or cur_entry.thickness_mm is None:
+                if not self._start_prep_job(context, obj, scene):
+                    self._finish(context)
+                    return {"CANCELLED"}
+                return {"RUNNING_MODAL"}
+
+            coord = (event.mouse_x - win_reg.x, event.mouse_y - win_reg.y)
+            ray_origin_w = view3d_utils.region_2d_to_origin_3d(win_reg, rv3d, coord)
+            ray_dir_w = view3d_utils.region_2d_to_vector_3d(win_reg, rv3d, coord)
+            res = pick_threshold_from_world_ray(
+                obj,
+                scene,
+                ray_origin_w,
+                ray_dir_w,
+                region_index=self._region_idx,
+            )
+            if res.hit:
+                self.report(
+                    {"INFO"},
+                    f"Set Max Thickness threshold to {res.applied_threshold_mm:.2f} mm",
+                )
+                self._finish(context)
+                return {"FINISHED"}
+            self.report({"WARNING"}, "Click directly on the active model to sample wall thickness")
+            return {"RUNNING_MODAL"}
 
         return {"RUNNING_MODAL"}
 
@@ -520,19 +841,25 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
 
         reg = pg_obj.regions.add()
         reg.name = "Auto Fragile" if not self.use_support_risk else "Auto Support Risk"
+        reg.enabled = False
         reg.spread_mm = 1.5
         reg.falloff_mm = 1.5
         reg.target_thickness_mm = pg_scene.safe_mm
         reg.thicken_threshold_mm = pg_scene.danger_mm
         set_region_seeds(reg, seeds)
-        pg_obj.active_region_index = len(pg_obj.regions) - 1
+        set_active_region_index_silent(pg_obj, len(pg_obj.regions) - 1)
         pg_obj.has_analysis = True
 
         if pg_scene.heatmap_mode == "NONE":
             pg_scene.heatmap_mode = "SELECTION_MASK"
 
-        apply_region_stack_to_object(
-            obj, scene, refresh_heatmap=True, force_debug=True, allow_async=True
+        update_selection_preview_on_object(
+            obj,
+            scene,
+            refresh_heatmap=True,
+            force_debug=True,
+            allow_async=True,
+            mark_pending=True,
         )
         self.report({"INFO"}, f"Auto-selected {len(seeds)} fragile seed vertices")
         return {"FINISHED"}
@@ -587,13 +914,15 @@ class PG_OT_clear_seeds(Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
-        obj_key = obj.data.as_pointer()
-        cancel_pending_stack_request(obj_key)
-        get_job_registry().cancel_stack_job(obj_key)
         pg = obj.printguard
         reg = pg.regions[pg.active_region_index]
+        was_enabled = bool(reg.enabled)
         set_region_seeds(reg, [])
-        apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+        clear_selection_highlight_on_object(obj, scene, refresh_heatmap=True)
+        if was_enabled:
+            apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+        else:
+            update_selection_preview_on_object(obj, scene, refresh_heatmap=True, allow_async=True)
         return {"FINISHED"}
 
 
@@ -691,7 +1020,9 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         reg = pg.regions[idx]
         set_region_seeds(reg, result["inverted"])
         reg.spread_mm = 0.0
-        apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
+        update_selection_preview_on_object(
+            obj, scene, refresh_heatmap=True, allow_async=True, mark_pending=True
+        )
         return {"FINISHED"}
 
     def execute(self, context):
@@ -714,7 +1045,7 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         inverted = np.flatnonzero(weights < 0.5).astype(int).tolist()
         set_region_seeds(reg, inverted)
         reg.spread_mm = 0.0
-        apply_region_stack_to_object(obj, scene, refresh_heatmap=True)
+        update_selection_preview_on_object(obj, scene, refresh_heatmap=True, mark_pending=True)
         return {"FINISHED"}
 
 
@@ -813,6 +1144,11 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         allow_async: bool,
     ) -> None:
         old_key = obj.data.as_pointer()
+        clear_deferred_edits_flag(old_key)
+        cancel_pending_stack_request(old_key)
+        get_job_registry().cancel_stack_job(old_key)
+        request_stop_threshold_pick_mode()
+
         _mark_self_geometry_update(old_key)
         apply_mesh_arrays_to_object(
             obj, output.delete_result.verts, output.delete_result.tris
@@ -823,28 +1159,50 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         idx = int(payload.region_index)
         if 0 <= idx < len(pg.regions):
             pg.regions.remove(idx)
-            pg.active_region_index = max(0, min(idx, len(pg.regions) - 1))
+            set_active_region_index_silent(pg, max(0, min(idx, len(pg.regions) - 1)))
 
         old_to_new = output.delete_result.old_to_new
         for rem_reg in pg.regions:
             remapped = remap_region_seeds(get_region_seeds(rem_reg), old_to_new)
-            set_region_seeds(rem_reg, remapped)
+            remapped_hist = remap_selection_history(
+                get_region_selection_history(rem_reg), old_to_new
+            )
+            set_region_selection_history(rem_reg, remapped_hist)
+            set_region_seeds(rem_reg, remapped, preserve_history=True)
 
         new_entry = output.cache_entry
         new_entry.topology_sig = _compute_topology_sig(obj.data, payload.local_to_mm)
+        new_entry.last_selection_weights = None
+        new_entry.last_seed_indices = None
         get_mesh_cache().put(obj, new_entry)
 
         pg.has_analysis = new_entry.thickness_mm is not None
         _sync_object_analysis_stats(
             obj, scene, new_entry.thickness_mm, new_entry.support_risk
         )
-
-        apply_region_stack_to_object(
+        _mark_self_geometry_update(old_key)
+        update_heatmap_overlay(
             obj,
             scene,
-            refresh_heatmap=True,
-            allow_async=allow_async,
+            selection_weights=None,
+            seed_indices=None,
+            use_baseline_metrics=True,
         )
+
+        if any(r.enabled for r in pg.regions):
+            apply_region_stack_to_object(
+                obj,
+                scene,
+                refresh_heatmap=True,
+                allow_async=allow_async,
+            )
+        else:
+            update_selection_preview_on_object(
+                obj,
+                scene,
+                refresh_heatmap=True,
+                allow_async=allow_async,
+            )
         tag_viewports_redraw()
 
         del_res = output.delete_result
@@ -905,6 +1263,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
 
 CLASSES = (
     PG_OT_pick_region,
+    PG_OT_pick_threshold,
     PG_OT_auto_select_fragile,
     PG_OT_clear_seeds,
     PG_OT_delete_highlighted,

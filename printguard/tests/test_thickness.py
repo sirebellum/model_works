@@ -374,3 +374,48 @@ def test_heatmap_post_thickening_color_shift():
     # Seeded+selected vertices shift from red (R > G) to safe green/teal (G > R)
     assert np.all(rgba_before[:50, 0] > rgba_before[:50, 1])
     assert np.all(rgba_after[:50, 1] > rgba_after[:50, 0])
+
+
+def test_heatmap_graded_section_highlighting():
+    """Danger, Caution, and Safe zones show distinct hues and internal gradients."""
+    # Verts: [Danger deep, Danger edge, Caution low, Caution high, Safe low, Safe thick]
+    t = np.array([0.20, 0.60, 0.75, 1.05, 1.15, 2.20], dtype=np.float32)
+    risk = np.zeros_like(t)
+
+    # 1. THICKNESS mode has graded Danger (red), Caution (amber->gold), and Safe (green->teal)
+    rgba_t = compute_heatmap_colors(
+        "THICKNESS", t, risk, None, None, danger_mm=0.7, safe_mm=1.1
+    )
+    assert rgba_t[0, 0] > 0.85 and rgba_t[0, 1] < 0.25  # Danger red
+    assert rgba_t[1, 1] > rgba_t[0, 1] + 0.08  # Internal Danger gradient
+    assert rgba_t[2, 0] > 0.85 and rgba_t[2, 1] > 0.45  # Caution amber
+    assert rgba_t[3, 1] > rgba_t[2, 1] + 0.10  # Internal Caution gradient
+    assert rgba_t[4, 1] > rgba_t[4, 0] + 0.40  # Safe green
+    assert rgba_t[5, 1] < rgba_t[4, 1] - 0.10  # Internal Safe gradient
+
+    # 2. SELECTION_MASK shows distinct zone hues and smooth Caution taper fading
+    w_full = np.ones_like(t)
+    rgba_s = compute_heatmap_colors(
+        "SELECTION_MASK", t, risk, w_full, None, danger_mm=0.7, safe_mm=1.1
+    )
+    # Danger -> blue/cyan (B > R), Caution -> amber/gold (R > B), Safe -> mint/teal (G > R)
+    assert rgba_s[0, 2] - rgba_s[0, 0] > 0.60
+    assert rgba_s[1, 1] > rgba_s[0, 1] + 0.15
+    assert rgba_s[2, 0] - rgba_s[2, 2] > 0.60
+    assert rgba_s[3, 1] > rgba_s[2, 1] + 0.15
+    assert rgba_s[4, 1] - rgba_s[4, 0] > 0.45
+
+    w_taper = np.array([1.0, 1.0, 0.85, 0.15, 0.0, 0.0], dtype=np.float32)
+    rgba_taper = compute_heatmap_colors(
+        "SELECTION_MASK",
+        t,
+        risk,
+        w_taper,
+        None,
+        danger_mm=0.7,
+        safe_mm=1.1,
+        baseline_thickness_mm=t,
+    )
+    # Safe vertices (weight 0) remain neutral slate; tapered Caution fades toward slate
+    assert np.allclose(rgba_taper[4, :3], [0.24, 0.26, 0.30], atol=1e-4)
+    assert rgba_taper[2, 0] > rgba_taper[3, 0] + 0.30

@@ -159,6 +159,96 @@ def _build_connected_fin_block(name: str = "ConnectedFinBlock") -> bpy.types.Obj
     return obj
 
 
+def _build_stepped_three_zone_mesh(name: str = "ThreeZoneStrip") -> bpy.types.Object:
+    """Create a connected 3-zone stepped strip (Danger 0.35 mm, Caution 0.90 mm, Safe 4.00 mm)."""
+    nx, ny, nz = 27, 5, 5
+    xs_mm = np.linspace(0.0, 13.0, nx)
+    ys_mm = np.linspace(-2.0, 2.0, ny)
+
+    def _hz_mm(x_mm: float) -> float:
+        if x_mm <= 4.0 + 1e-6:
+            return 0.175
+        if x_mm <= 4.5 + 1e-6:
+            u = (x_mm - 4.0) / 0.5
+            return 0.175 + u * (0.45 - 0.175)
+        if x_mm <= 8.0 + 1e-6:
+            return 0.45
+        if x_mm <= 8.5 + 1e-6:
+            u = (x_mm - 8.0) / 0.5
+            return 0.45 + u * (2.00 - 0.45)
+        return 2.00
+
+    coord_to_idx: dict[tuple[int, int, int], int] = {}
+    verts_m: list[list[float]] = []
+
+    def _get_v(ix: int, iy: int, iz: int) -> int:
+        key = (ix, iy, iz)
+        if key not in coord_to_idx:
+            coord_to_idx[key] = len(verts_m)
+            xm = float(xs_mm[ix])
+            ym = float(ys_mm[iy])
+            hz = _hz_mm(xm)
+            zm = -hz + 2.0 * hz * (iz / float(nz - 1))
+            verts_m.append([xm * 0.001, ym * 0.001, zm * 0.001])
+        return coord_to_idx[key]
+
+    tris: list[list[int]] = []
+
+    def _add_quad(a: int, b: int, c: int, d: int) -> None:
+        tris.append([a, b, c])
+        tris.append([a, c, d])
+
+    for ix in range(nx - 1):
+        for iy in range(ny - 1):
+            _add_quad(
+                _get_v(ix, iy, nz - 1),
+                _get_v(ix + 1, iy, nz - 1),
+                _get_v(ix + 1, iy + 1, nz - 1),
+                _get_v(ix, iy + 1, nz - 1),
+            )
+            _add_quad(
+                _get_v(ix, iy, 0),
+                _get_v(ix, iy + 1, 0),
+                _get_v(ix + 1, iy + 1, 0),
+                _get_v(ix + 1, iy, 0),
+            )
+    for ix in range(nx - 1):
+        for iz in range(nz - 1):
+            _add_quad(
+                _get_v(ix, ny - 1, iz),
+                _get_v(ix, ny - 1, iz + 1),
+                _get_v(ix + 1, ny - 1, iz + 1),
+                _get_v(ix + 1, ny - 1, iz),
+            )
+            _add_quad(
+                _get_v(ix, 0, iz),
+                _get_v(ix + 1, 0, iz),
+                _get_v(ix + 1, 0, iz + 1),
+                _get_v(ix, 0, iz + 1),
+            )
+    for iy in range(ny - 1):
+        for iz in range(nz - 1):
+            _add_quad(
+                _get_v(nx - 1, iy, iz),
+                _get_v(nx - 1, iy + 1, iz),
+                _get_v(nx - 1, iy + 1, iz + 1),
+                _get_v(nx - 1, iy, iz + 1),
+            )
+            _add_quad(
+                _get_v(0, iy, iz),
+                _get_v(0, iy, iz + 1),
+                _get_v(0, iy + 1, iz + 1),
+                _get_v(0, iy + 1, iz),
+            )
+
+    mesh = bpy.data.meshes.new(f"{name}Mesh")
+    mesh.from_pydata(verts_m, [], tris)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
 class TestPrintGuardBlenderCLI(unittest.TestCase):
     """Feature-by-feature headless CLI integration test suite for PrintGuard."""
 
@@ -252,6 +342,8 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             "region_remove",
             "region_duplicate",
             "region_move",
+            "apply_thickening",
+            "remove_thickening",
             "reset_mesh",
             "manifold_audit",
             "finalize_mesh",
@@ -451,6 +543,73 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         seeds_after_rem = set(get_region_seeds(obj.printguard.regions[0]))
         self.assertNotIn(res_add.hit_vertex, seeds_after_rem)
 
+        # Smart-Click ADD floods multiple hair seeds; one Smart-Click REMOVE erases all of them
+        res_add_flood = pick_seed_from_world_ray(
+            obj,
+            scene,
+            (float(hair_world.x), float(hair_world.y), float(hair_world.z)),
+            (1.0, 0.0, 0.0),
+            mode="ADD",
+            smart_click=True,
+        )
+        self.assertTrue(res_add_flood.hit)
+        self.assertGreater(res_add_flood.flooded_count, 5)
+        seeds_with_hair = set(get_region_seeds(obj.printguard.regions[0]))
+        self.assertGreater(len(seeds_with_hair & set(groups["hair"])), 5)
+
+        res_rem_flood = pick_seed_from_world_ray(
+            obj,
+            scene,
+            (float(hair_world.x), float(hair_world.y), float(hair_world.z)),
+            (1.0, 0.0, 0.0),
+            mode="REMOVE",
+            smart_click=True,
+        )
+        self.assertTrue(res_rem_flood.hit)
+        seeds_after_flood_rem = set(get_region_seeds(obj.printguard.regions[0]))
+        self.assertEqual(len(seeds_after_flood_rem & set(groups["hair"])), 0)
+        self.assertEqual(seeds_after_flood_rem, blade_seeds_after_new)
+
+        # REMOVE on an unselected far-away part (torso) must NOT remove blade seeds
+        torso_center = np.mean(entry.graph.verts[np.array(groups["torso"], dtype=np.int32)], axis=0)
+        torso_world = obj.matrix_world @ Vector(
+            (float(torso_center[0]), 0.015, float(torso_center[2]))
+        )
+        res_rem_torso = pick_seed_from_world_ray(
+            obj,
+            scene,
+            (float(torso_world.x), float(torso_world.y), float(torso_world.z)),
+            (0.0, -1.0, 0.0),
+            mode="REMOVE",
+            smart_click=False,
+        )
+        self.assertTrue(res_rem_torso.hit)
+        self.assertEqual(set(get_region_seeds(obj.printguard.regions[0])), blade_seeds_after_new)
+
+        # REMOVE with smart_click=False also clears neighboring seeds within spread+falloff
+        res_rem_spread = pick_seed_from_world_ray(
+            obj,
+            scene,
+            (float(hair_world.x), float(hair_world.y), float(hair_world.z)),
+            (1.0, 0.0, 0.0),
+            mode="ADD",
+            smart_click=True,
+        )
+        self.assertTrue(res_rem_spread.hit)
+        res_rem_area = pick_seed_from_world_ray(
+            obj,
+            scene,
+            (float(hair_world.x), float(hair_world.y), float(hair_world.z)),
+            (1.0, 0.0, 0.0),
+            mode="REMOVE",
+            smart_click=False,
+        )
+        self.assertTrue(res_rem_area.hit)
+        self.assertEqual(
+            len(set(get_region_seeds(obj.printguard.regions[0])) & set(groups["hair"])),
+            0,
+        )
+
         # Connected fin-on-block: Smart Click stops at thick wall
         fin_obj = _build_connected_fin_block("FinBlock")
         with _op_override(fin_obj):
@@ -554,12 +713,13 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         reg = obj.printguard.regions[0]
         set_region_seeds(reg, [cape_center_v])
 
-        # Mutate properties via temp_override context (triggers Blender update= callbacks)
+        # Mutate properties via temp_override context, then click Apply to thicken
         with _op_override(obj):
             reg.spread_mm = 12.0
             reg.falloff_mm = 2.0
             reg.crease_stop_enabled = True
             reg.crease_angle_deg = 65.0
+            bpy.ops.printguard.apply_thickening()
 
         sk = obj.data.shape_keys
         self.assertIsNotNone(sk)
@@ -582,6 +742,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             reg_hair.falloff_mm = 1.0
             reg_hair.crease_stop_enabled = True
             reg_hair.crease_angle_deg = 70.0
+            bpy.ops.printguard.apply_thickening()
 
         from printguard.core.diagnostics import get_diagnostics_manager
 
@@ -635,6 +796,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             bpy.ops.printguard.region_add()
         r0 = obj.printguard.regions[0]
         r0.name = "Hair Strand"
+        r0.enabled = True
         dm.record_smart_click(obj.data.as_pointer(), r0.name, sc_stats)
         set_region_seeds(r0, hair_flood)
         r0.spread_mm = 2.0
@@ -650,6 +812,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             bpy.ops.printguard.region_add()
         r1 = obj.printguard.regions[1]
         r1.name = "Sword Blade"
+        r1.enabled = True
         blade_pts = entry.graph.verts[blade_idx]
         blade_centroid = np.mean(blade_pts, axis=0)
         blade_center_v = int(
@@ -669,6 +832,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             bpy.ops.printguard.region_add()
         r2 = obj.printguard.regions[2]
         r2.name = "Hovering Cape"
+        r2.enabled = True
         cape_pts = entry.graph.verts[cape_idx]
         cape_center_v = int(
             cape_idx[int(np.argmin(np.linalg.norm(cape_pts - np.mean(cape_pts, axis=0), axis=1)))]
@@ -699,6 +863,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             bpy.ops.printguard.region_add()
         r3 = obj.printguard.regions[3]
         r3.name = "Hair Tip Additive"
+        r3.enabled = True
         set_region_seeds(r3, [int(hair_idx[0])])
         r3.spread_mm = 3.0
         r3.falloff_mm = 1.0
@@ -807,10 +972,20 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         sp = spaces[0]
         orig_ct = str(sp.shading.color_type)
         clear_viewport_shading_cache()
+        sp.shading.color_type = "OBJECT"
         _apply_viewport_shading_to_space(sp, True)
         self.assertEqual(sp.shading.color_type, "VERTEX")
         _apply_viewport_shading_to_space(sp, False)
-        self.assertEqual(sp.shading.color_type, orig_ct)
+        self.assertEqual(sp.shading.color_type, "OBJECT")
+
+        # Regression test: Hide Highlighting still exits VERTEX after reload/file-reopen
+        # when the in-memory shading restoration cache is empty.
+        _apply_viewport_shading_to_space(sp, True)
+        self.assertEqual(sp.shading.color_type, "VERTEX")
+        clear_viewport_shading_cache()
+        _apply_viewport_shading_to_space(sp, False)
+        self.assertEqual(sp.shading.color_type, "MATERIAL")
+        sp.shading.color_type = orig_ct
 
     def test_08_watertight_remesh_manifold_audit_and_export_roundtrip(self) -> None:
         """Commit voxel remesh, audit manifoldness, export STL/3MF, and re-import STL."""
@@ -898,6 +1073,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             bpy.ops.printguard.analyze_fragility()
             bpy.ops.printguard.auto_select_fragile(use_support_risk=False)
+            bpy.ops.printguard.apply_thickening()
             bpy.ops.printguard.finalize_mesh()
 
         with _op_override(obj):
@@ -999,6 +1175,85 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertTrue(cancel_job.is_done())
         self.assertTrue(cancel_job.is_cancelled)
         self.assertLess(time.perf_counter() - t0, 1.0)
+
+        # 4. Regression test: _ModalPickBase._start_prep_job must start its BackgroundJob
+        #    so clicking Pick Region before Analyze Fragility completes cleanly instead of 0% hang
+        from printguard.core.async_jobs import get_job_registry
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.operators.selection_ops import _ModalPickBase
+
+        prep_obj, _ = build_synthetic_miniature("PickPrepObj")
+        self.assertFalse(prep_obj.printguard.has_analysis)
+        self.assertIsNone(get_mesh_cache().get(prep_obj))
+
+        class _PrepHarness(_ModalPickBase):
+            _modal_cursor = "CROSSHAIR"
+            _prep_job_title = "Preparing Pick Analysis"
+
+            def _update_header(self, _ctx):
+                pass
+
+            def _finish(self, _ctx):
+                self._cleanup_prep(_ctx)
+
+        class _MockWM:
+            def __init__(self):
+                self.modal_calls = 0
+
+            def event_timer_add(self, *_a, **_kw):
+                return object()
+
+            def event_timer_remove(self, *_a, **_kw):
+                pass
+
+            def progress_begin(self, *_a, **_kw):
+                pass
+
+            def progress_update(self, *_a, **_kw):
+                pass
+
+            def progress_end(self, *_a, **_kw):
+                pass
+
+            def modal_handler_add(self, *_a, **_kw):
+                self.modal_calls += 1
+
+        mock_wm = _MockWM()
+        mock_ctx = type(
+            "_PrepCtx",
+            (),
+            {
+                "window_manager": mock_wm,
+                "window": None,
+                "area": None,
+                "workspace": None,
+                "scene": scene,
+                "active_object": prep_obj,
+                "object": prep_obj,
+                "screen": None,
+            },
+        )()
+        harness = _PrepHarness()
+        harness._init_modal_state(prep_obj, scene)
+        self.assertTrue(harness._start_prep_job(mock_ctx, prep_obj, scene))
+        self.assertEqual(mock_wm.modal_calls, 1)
+        prep_job = harness._prep_job
+        self.assertIsNotNone(prep_job)
+        assert prep_job is not None
+        prep_job.join(timeout=10.0)
+        self.assertTrue(prep_job.is_done())
+        self.assertIsNone(prep_job.error)
+        self.assertAlmostEqual(prep_job.get_state()[0], 1.0, places=3)
+
+        timer_ev = type(
+            "_TimerEv", (), {"type": "TIMER", "value": "NOTHING", "mouse_x": 0, "mouse_y": 0}
+        )()
+        res_modal = harness._handle_prep_modal(mock_ctx, timer_ev)
+        self.assertEqual(res_modal, {"RUNNING_MODAL"})
+        self.assertTrue(prep_obj.printguard.has_analysis)
+        self.assertIsNotNone(get_mesh_cache().get_valid(prep_obj, scene).thickness_mm)
+        self.assertFalse(get_job_registry().has_active_modal())
+        harness._remove_stop_timer(mock_ctx)
 
     def test_11_all_heavy_operators_async_and_cache_validity(self) -> None:
         """Verify all heavy operators use PG_AsyncModalMixin and overlay/audit parity."""
@@ -1145,15 +1400,17 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
                 f"Spread growth should visibly update {COLOR_ATTR_NAME} in {mode} mode",
             )
 
-        # 2. Thickening updates deformed thickness & THICKNESS heatmap colors cleanly
+        # 2. Thickening updates deformed thickness & THICKNESS heatmap colors cleanly on Apply
         with _op_override(obj):
             pg_scene.heatmap_mode = "THICKNESS"
             reg.thickness_mode = "MIN_FLOOR"
             reg.target_thickness_mm = 0.35
+            bpy.ops.printguard.apply_thickening()
         col_unthickened = _read_colors(obj)
 
         with _op_override(obj):
             reg.target_thickness_mm = 1.6
+            bpy.ops.printguard.apply_thickening()
         col_thickened = _read_colors(obj)
 
         self.assertTrue(np.allclose(entry.thickness_mm, baseline_thickness, atol=1e-6))
@@ -1177,6 +1434,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             reg.thickness_mode = "ADDITIVE"
             reg.delta_thickness_mm = 1.2
+            bpy.ops.printguard.apply_thickening()
         assert entry.deformed_thickness_mm is not None
         self.assertGreater(
             float(entry.deformed_thickness_mm[fin_vert]),
@@ -1186,6 +1444,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             reg.thickness_mode = "BACKFACE_WEIGHTED"
             reg.target_thickness_mm = 1.6
+            bpy.ops.printguard.apply_thickening()
         assert entry.deformed_thickness_mm is not None
         self.assertGreater(float(entry.deformed_thickness_mm[fin_vert]), 1.2)
 
@@ -1196,10 +1455,12 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             reg.falloff_mm = 0.5
             reg.thickness_mode = "MIN_FLOOR"
             reg.target_thickness_mm = 0.8
+            bpy.ops.printguard.apply_thickening()
         cnt_thin_tgt = int(reg.stat_vertex_count)
 
         with _op_override(obj):
             reg.target_thickness_mm = 3.0
+            bpy.ops.printguard.apply_thickening()
         cnt_thick_tgt = int(reg.stat_vertex_count)
         self.assertGreater(cnt_thick_tgt, cnt_thin_tgt)
         self.assertEqual(int(obj.printguard.last_flipped_faces), 0)
@@ -1210,6 +1471,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             reg.spread_mm = 7.0
             reg.falloff_mm = 1.5
             reg.target_thickness_mm = 1.6
+            bpy.ops.printguard.apply_thickening()
 
         # 3. Threshold changes, region enable toggle, and clear_seeds update PG_ThicknessHeatmap
         col_before_thresh = _read_colors(obj)
@@ -1227,12 +1489,12 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             pg_scene.safe_mm = 1.1
             reg.thickness_mode = "MIN_FLOOR"
             reg.target_thickness_mm = 1.6
-            reg.enabled = False
+            bpy.ops.printguard.remove_thickening()
         col_disabled = _read_colors(obj)
         self.assertGreater(float(col_disabled[other_fin, 0]), float(col_disabled[other_fin, 1]))
 
         with _op_override(obj):
-            reg.enabled = True
+            bpy.ops.printguard.apply_thickening()
         col_reenabled = _read_colors(obj)
         self.assertGreater(
             float(col_reenabled[other_fin, 1]), float(col_reenabled[other_fin, 0])
@@ -1613,6 +1875,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             reg.falloff_mm = 0.0
             reg.thickness_mode = "MIN_FLOOR"
             reg.target_thickness_mm = 1.2
+            bpy.ops.printguard.apply_thickening()
             pg_scene.heatmap_mode = "SELECTION_MASK"
 
         base_co = entry.graph.verts
@@ -1628,6 +1891,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             reg.thicken_threshold_enabled = True
             reg.thicken_threshold_mm = 0.68
+            bpy.ops.printguard.apply_thickening()
 
         obj.data.shape_keys.key_blocks["PrintGuard"].data.foreach_get("co", sk_co)
         disp_on_mm = np.linalg.norm(sk_co.reshape((-1, 3)) - base_co, axis=1) * 1000.0
@@ -1649,10 +1913,1332 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             reg.thickness_mode = "ADDITIVE"
             reg.delta_thickness_mm = 0.5
+            bpy.ops.printguard.apply_thickening()
         obj.data.shape_keys.key_blocks["PrintGuard"].data.foreach_get("co", sk_co)
         disp_add_mm = np.linalg.norm(sk_co.reshape((-1, 3)) - base_co, axis=1) * 1000.0
         self.assertGreater(float(np.mean(disp_add_mm[string_idx])), 0.15)
         self.assertLess(float(np.max(disp_add_mm[bow_idx])), 1e-4)
+
+    def test_16_defer_edits_while_picking_and_active_panel_cleanup(self) -> None:
+        """Verify Shift/Alt hide edits while picking, restore on release, and panel UI."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.operators.selection_ops import (
+            _is_pick_modifier_held,
+            reset_pick_mode_state,
+        )
+        from printguard.state.properties import (
+            get_region_seeds,
+            has_deferred_edits,
+            is_pick_modifier_deferred,
+            pause_model_edits_for_picking,
+            resume_model_edits_after_picking,
+            set_pick_mode_active,
+            set_pick_modifier_deferred,
+        )
+        from printguard.ui.panels import (
+            PG_PT_active_region,
+            PG_PT_regions,
+            PG_PT_setup_analysis,
+        )
+        from printguard.viewport.overlay import COLOR_ATTR_NAME
+
+        def _read_colors(mesh_obj) -> np.ndarray:
+            ca = mesh_obj.data.color_attributes.get(COLOR_ATTR_NAME)
+            self.assertIsNotNone(ca)
+            assert ca is not None
+            arr = np.empty(len(mesh_obj.data.vertices) * 4, dtype=np.float32)
+            ca.data.foreach_get("color", arr)
+            return arr.reshape((len(mesh_obj.data.vertices), 4))
+
+        def _ev(ev_type="NONE", ev_value="NOTHING", shift=False, alt=False):
+            return type(
+                "_EvStub",
+                (),
+                {"type": ev_type, "value": ev_value, "shift": shift, "alt": alt},
+            )()
+
+        obj, groups = build_synthetic_miniature("DeferPickMini")
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        self.assertFalse(hasattr(pg_scene, "defer_edits_while_picking"))
+
+        # Verify Shift/Alt modifier detection helper across press, release, and mouse events
+        self.assertFalse(_is_pick_modifier_held(_ev("MOUSEMOVE")))
+        self.assertTrue(_is_pick_modifier_held(_ev("LEFT_SHIFT", "PRESS", shift=False)))
+        self.assertFalse(_is_pick_modifier_held(_ev("LEFT_SHIFT", "RELEASE", shift=True)))
+        self.assertTrue(_is_pick_modifier_held(_ev("RIGHT_ALT", "PRESS", alt=False)))
+        self.assertFalse(_is_pick_modifier_held(_ev("RIGHT_ALT", "RELEASE", alt=True)))
+        self.assertTrue(_is_pick_modifier_held(_ev("LEFT_SHIFT", "RELEASE", shift=True, alt=True)))
+        self.assertTrue(_is_pick_modifier_held(_ev("LEFTMOUSE", "PRESS", shift=True)))
+        self.assertTrue(_is_pick_modifier_held(_ev("LEFTMOUSE", "PRESS", alt=True)))
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None and entry.thickness_mm is not None
+        blade_idx = np.array(groups["blade"], dtype=np.int32)
+        hair_idx = np.array(groups["hair"], dtype=np.int32)
+        cape_idx = np.array(groups["cape"], dtype=np.int32)
+        torso_idx = np.array(groups["torso"], dtype=np.int32)
+
+        blade_center = np.mean(entry.graph.verts[blade_idx], axis=0)
+        hair_center = np.mean(entry.graph.verts[hair_idx], axis=0)
+        cape_center = np.mean(entry.graph.verts[cape_idx], axis=0)
+
+        try:
+            # 1. Start Pick mode WITHOUT Shift/Alt: normal LMB (NEW) on blade ONLY highlights
+            #    until Apply is pressed (never auto-applies deformation on selection)
+            set_pick_mode_active(True)
+            set_pick_modifier_deferred(False)
+            self.assertFalse(is_pick_modifier_deferred())
+
+            with _op_override(obj):
+                res_blade = pick_seed_from_ray(
+                    obj,
+                    scene,
+                    (float(blade_center[0]), 0.010, float(blade_center[2])),
+                    (0.0, -1.0, 0.0),
+                    mode="NEW",
+                    smart_click=False,
+                )
+                self.assertTrue(res_blade.hit)
+
+            self.assertEqual(len(obj.printguard.regions), 1)
+            self.assertFalse(has_deferred_edits(obj))
+            self.assertTrue(obj.printguard.thickening_pending)
+            self.assertFalse(obj.printguard.regions[0].enabled)
+            self.assertIsNone(obj.data.shape_keys)
+
+            # Pressing Apply applies blade edits to PrintGuard shape key
+            with _op_override(obj):
+                self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
+            self.assertIsNotNone(obj.data.shape_keys)
+            assert obj.data.shape_keys is not None
+            pg_sk = obj.data.shape_keys.key_blocks.get("PrintGuard")
+            self.assertIsNotNone(pg_sk)
+            assert pg_sk is not None
+            self.assertFalse(pg_sk.mute)
+
+            sk_co = np.empty(len(entry.graph.verts) * 3, dtype=np.float32)
+            pg_sk.data.foreach_get("co", sk_co)
+            disp_blade = np.linalg.norm(
+                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
+            ) * 1000.0
+            self.assertGreater(float(np.max(disp_blade[blade_idx])), 0.20)
+            self.assertLess(float(np.max(disp_blade[torso_idx])), 1e-4)
+
+            # 2. Hold Shift in Pick mode -> PrintGuard shape key mutes immediately and THICKNESS
+            #    heatmap shows baseline red on thin parts; Shift+LMB (ADD) updates seeds/stats/
+            #    heatmap while keeping hair and cape un-deformed until Shift is released.
+            assert entry.deformed_thickness_mm is not None
+            other_blade = next(
+                int(v)
+                for v in blade_idx
+                if int(v) != res_blade.hit_vertex
+                and float(entry.deformed_thickness_mm[v]) >= 0.95
+                and float(entry.thickness_mm[v]) < pg_scene.danger_mm
+            )
+            with _op_override(obj):
+                pg_scene.heatmap_mode = "THICKNESS"
+            col_edited = _read_colors(obj)
+            self.assertGreater(
+                float(col_edited[other_blade, 1]),
+                float(col_edited[other_blade, 0]),
+            )
+
+            set_pick_modifier_deferred(True)
+            pause_model_edits_for_picking(obj, scene)
+            self.assertTrue(is_pick_modifier_deferred())
+            self.assertTrue(pg_sk.mute)
+            col_paused = _read_colors(obj)
+            self.assertGreater(
+                float(col_paused[other_blade, 0]),
+                float(col_paused[other_blade, 1]),
+            )
+
+            with _op_override(obj):
+                res_hair = pick_seed_from_ray(
+                    obj,
+                    scene,
+                    (-0.012, float(hair_center[1]), float(hair_center[2])),
+                    (1.0, 0.0, 0.0),
+                    mode="ADD",
+                    smart_click=False,
+                )
+                self.assertTrue(res_hair.hit)
+                res_cape = pick_seed_from_ray(
+                    obj,
+                    scene,
+                    (float(cape_center[0]), -0.015, float(cape_center[2])),
+                    (0.0, 1.0, 0.0),
+                    mode="ADD",
+                    smart_click=False,
+                )
+                self.assertTrue(res_cape.hit)
+
+            reg = obj.printguard.regions[0]
+            seeds = set(get_region_seeds(reg))
+            self.assertIn(res_blade.hit_vertex, seeds)
+            self.assertIn(res_hair.hit_vertex, seeds)
+            self.assertIn(res_cape.hit_vertex, seeds)
+            self.assertGreater(int(reg.stat_vertex_count), 0)
+            self.assertTrue(pg_sk.mute)
+            self.assertTrue(has_deferred_edits(obj))
+            pg_sk.data.foreach_get("co", sk_co)
+            disp_paused = np.linalg.norm(
+                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
+            ) * 1000.0
+            self.assertLess(float(np.max(disp_paused[hair_idx])), 1e-4)
+            self.assertLess(float(np.max(disp_paused[cape_idx])), 1e-4)
+
+            # Release Shift -> unmutes previously applied blade edits WITHOUT auto-applying
+            # new hair/cape seeds until Apply is explicitly pressed
+            set_pick_modifier_deferred(False)
+            resume_model_edits_after_picking(obj, scene, allow_async=False)
+            self.assertFalse(is_pick_modifier_deferred())
+            self.assertFalse(has_deferred_edits(obj))
+            self.assertFalse(pg_sk.mute)
+            pg_sk.data.foreach_get("co", sk_co)
+            disp_unapplied = np.linalg.norm(
+                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
+            ) * 1000.0
+            self.assertGreater(float(np.max(disp_unapplied[blade_idx])), 0.20)
+            self.assertLess(float(np.max(disp_unapplied[hair_idx])), 1e-4)
+            self.assertLess(float(np.max(disp_unapplied[cape_idx])), 1e-4)
+
+            # Pressing Apply commits blade, hair, and cape deformations
+            with _op_override(obj):
+                self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
+            pg_sk.data.foreach_get("co", sk_co)
+            disp_after = np.linalg.norm(
+                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
+            ) * 1000.0
+            self.assertGreater(float(np.max(disp_after[blade_idx])), 0.20)
+            self.assertGreater(float(np.max(disp_after[hair_idx])), 0.20)
+            self.assertGreater(float(np.max(disp_after[cape_idx])), 0.20)
+            self.assertLess(float(np.max(disp_after[torso_idx])), 1e-4)
+
+            # 3. Hold Alt without clicking -> mutes; release Alt -> restores unmuted edits
+            set_pick_modifier_deferred(True)
+            pause_model_edits_for_picking(obj, scene)
+            self.assertTrue(pg_sk.mute)
+            set_pick_modifier_deferred(False)
+            resume_model_edits_after_picking(obj, scene, allow_async=False)
+            self.assertFalse(pg_sk.mute)
+
+            # 4. Hold Alt and REMOVE cape seed -> edits stay hidden while Alt held;
+            #    releasing Alt unmutes without re-applying until Apply is pressed
+            set_pick_modifier_deferred(True)
+            pause_model_edits_for_picking(obj, scene)
+            with _op_override(obj):
+                res_rem = pick_seed_from_ray(
+                    obj,
+                    scene,
+                    (float(cape_center[0]), -0.015, float(cape_center[2])),
+                    (0.0, 1.0, 0.0),
+                    mode="REMOVE",
+                    smart_click=False,
+                )
+                self.assertTrue(res_rem.hit)
+            self.assertTrue(pg_sk.mute)
+            self.assertNotIn(res_cape.hit_vertex, set(get_region_seeds(reg)))
+
+            set_pick_mode_active(False)
+            resume_model_edits_after_picking(obj, scene, allow_async=False)
+            self.assertFalse(pg_sk.mute)
+            with _op_override(obj):
+                self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
+            pg_sk.data.foreach_get("co", sk_co)
+            disp_no_cape = np.linalg.norm(
+                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
+            ) * 1000.0
+            self.assertGreater(float(np.max(disp_no_cape[hair_idx])), 0.20)
+            self.assertLess(float(np.max(disp_no_cape[cape_idx])), 1e-4)
+
+            # 5. UI panel check: Active Region Controls draws show_highlighting (not heatmap_mode
+            #    or show_ghost); Setup & Analysis draws all three (and no scale controls);
+            #    Reinforcement Regions draws smart_click_flood (and no defer_edits_while_picking).
+            class _OpStub:
+                pass
+
+            class _LayoutRecorder:
+                def __init__(
+                    self,
+                    props: list[str] | None = None,
+                    operators: list[str] | None = None,
+                ) -> None:
+                    self.props = props if props is not None else []
+                    self.operators = operators if operators is not None else []
+                    self.scale_x = 1.0
+                    self.scale_y = 1.0
+                    self.alert = False
+                    self.enabled = True
+                    self.alignment = "LEFT"
+
+                def box(self):
+                    return _LayoutRecorder(self.props, self.operators)
+
+                def row(self, align=False):
+                    return _LayoutRecorder(self.props, self.operators)
+
+                def column(self, align=False):
+                    return _LayoutRecorder(self.props, self.operators)
+
+                def label(self, text="", icon="NONE"):
+                    return None
+
+                def prop(self, data, property_name, **_kwargs):
+                    self.props.append(property_name)
+
+                def operator(self, operator_id, **_kwargs):
+                    self.operators.append(operator_id)
+                    return _OpStub()
+
+                def template_list(self, *_args, **_kwargs):
+                    return None
+
+                def separator(self):
+                    return None
+
+            def _draw_panel(panel_cls) -> tuple[list[str], list[str]]:
+                rec = _LayoutRecorder()
+                inst = type("_PanelStub", (), {"layout": rec})()
+                ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+                panel_cls.draw(inst, ctx)
+                return rec.props, rec.operators
+
+            active_props, _ = _draw_panel(PG_PT_active_region)
+            self.assertIn("show_highlighting", active_props)
+            self.assertNotIn("heatmap_mode", active_props)
+            self.assertNotIn("show_ghost", active_props)
+
+            setup_props, setup_ops = _draw_panel(PG_PT_setup_analysis)
+            self.assertIn("show_highlighting", setup_props)
+            self.assertIn("heatmap_mode", setup_props)
+            self.assertIn("show_ghost", setup_props)
+            self.assertNotIn("target_height_mm", setup_props)
+            self.assertNotIn("printguard.set_target_height", setup_ops)
+            self.assertNotIn("printguard.normalize_scale", setup_ops)
+
+            regions_props, _ = _draw_panel(PG_PT_regions)
+            self.assertIn("smart_click_flood", regions_props)
+            self.assertNotIn("defer_edits_while_picking", regions_props)
+        finally:
+            reset_pick_mode_state()
+
+    def test_17_commit_preserves_exact_detail_and_highres_remesh(self) -> None:
+        """Verify Commit & Prepare keeps exact topology/detail by default and high-res remesh."""
+        from mathutils import Matrix
+        from mathutils.bvhtree import BVHTree
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+
+        obj, groups = build_synthetic_miniature("CommitDetailMini")
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+
+        self.assertFalse(pg_scene.voxel_remesh_enabled)
+        self.assertAlmostEqual(pg_scene.voxel_size_mm, 0.025, places=4)
+
+        orig_vert_count = len(obj.data.vertices)
+        orig_poly_count = len(obj.data.polygons)
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None
+        base_verts = entry.graph.verts.copy()
+        blade_idx = np.array(groups["blade"], dtype=np.int32)
+        torso_idx = np.array(groups["torso"], dtype=np.int32)
+        blade_center = np.mean(base_verts[blade_idx], axis=0)
+
+        res_pick = pick_seed_from_ray(
+            obj,
+            scene,
+            (float(blade_center[0]), 0.010, float(blade_center[2])),
+            (0.0, -1.0, 0.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res_pick.hit)
+        with _op_override(obj):
+            self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
+
+        # Hidden decimate_ratio must be ignored when voxel_remesh_enabled is False
+        pg_scene.keep_original_backup = True
+        pg_scene.decimate_ratio = 0.5
+        with _op_override(obj):
+            res_fin = bpy.ops.printguard.finalize_mesh()
+        self.assertEqual(res_fin, {"FINISHED"})
+
+        ready_obj = bpy.context.view_layer.objects.active
+        self.assertIsNotNone(ready_obj)
+        assert ready_obj is not None
+        self.assertTrue(ready_obj.name.endswith("_PrintReady"))
+        self.assertEqual(len(ready_obj.data.vertices), orig_vert_count)
+        self.assertEqual(len(ready_obj.data.polygons), orig_poly_count)
+        self.assertTrue(ready_obj.printguard.audit_watertight)
+        self.assertEqual(ready_obj.printguard.audit_non_manifold, 0)
+        self.assertEqual(ready_obj.printguard.audit_boundary, 0)
+
+        ready_co = np.empty(orig_vert_count * 3, dtype=np.float32)
+        ready_obj.data.vertices.foreach_get("co", ready_co)
+        disp_mm = np.linalg.norm(ready_co.reshape((-1, 3)) - base_verts, axis=1) * 1000.0
+        self.assertGreater(float(np.max(disp_mm[blade_idx])), 0.20)
+        self.assertLess(float(np.max(disp_mm[torso_idx])), 1e-6)
+
+        # When Voxel Remesh is enabled, default 0.025 mm preserves sharp angled blade edges
+        pg_scene.decimate_ratio = 1.0
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.subdivide_edges(bm, edges=list(bm.edges), cuts=4, use_grid_fill=True)
+        for v in bm.verts:
+            taper = max(0.06, 1.0 - 1.88 * abs(v.co.x))
+            v.co.x *= 0.003
+            v.co.y *= 0.0005 * taper
+            v.co.z *= 0.015
+        rot = Matrix.Rotation(0.55, 3, "Z") @ Matrix.Rotation(0.35, 3, "X")
+        bmesh.ops.rotate(bm, verts=bm.verts, cent=(0.0, 0.0, 0.0), matrix=rot)
+        blade_mesh = bpy.data.meshes.new("SharpBladeMesh")
+        bm.to_mesh(blade_mesh)
+        bm.free()
+        blade_obj = bpy.data.objects.new("SharpBladeObj", blade_mesh)
+        scene.collection.objects.link(blade_obj)
+
+        orig_blade_verts = np.array(
+            [tuple(v.co) for v in blade_obj.data.vertices], dtype=np.float32
+        )
+
+        pg_scene.keep_original_backup = True
+        pg_scene.voxel_remesh_enabled = True
+        with _op_override(blade_obj):
+            res_remesh = bpy.ops.printguard.finalize_mesh()
+        self.assertEqual(res_remesh, {"FINISHED"})
+        remeshed_obj = bpy.context.view_layer.objects.active
+        self.assertIsNotNone(remeshed_obj)
+        assert remeshed_obj is not None
+        self.assertTrue(remeshed_obj.printguard.audit_watertight)
+        self.assertEqual(remeshed_obj.printguard.audit_non_manifold, 0)
+
+        rm = remeshed_obj.data
+        rm.calc_loop_triangles()
+        rv = np.empty(len(rm.vertices) * 3, dtype=np.float32)
+        rm.vertices.foreach_get("co", rv)
+        rv = rv.reshape((-1, 3))
+        rt = np.empty(len(rm.loop_triangles) * 3, dtype=np.int32)
+        rm.loop_triangles.foreach_get("vertices", rt)
+        rt = rt.reshape((-1, 3))
+        bvh = BVHTree.FromPolygons(rv.tolist(), rt.tolist())
+        edge_errs_mm = [bvh.find_nearest(tuple(p.tolist()))[3] * 1000.0 for p in orig_blade_verts]
+        self.assertLess(float(np.max(edge_errs_mm)), 0.02)
+
+    def test_18_manual_apply_and_remove_thickening(self) -> None:
+        """Verify thickness changes wait for Apply and Remove clears all thickening."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import get_region_seeds
+        from printguard.ui.panels import PG_PT_active_region
+
+        obj, groups = build_synthetic_miniature("ManualThickenMini")
+        scene = bpy.context.scene
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None
+        base_verts = entry.graph.verts.copy()
+        blade_idx = np.array(groups["blade"], dtype=np.int32)
+        hair_idx = np.array(groups["hair"], dtype=np.int32)
+        blade_center = np.mean(base_verts[blade_idx], axis=0)
+        hair_center = np.mean(base_verts[hair_idx], axis=0)
+
+        # Create 2 regions (blade and hair): must highlight ONLY and never auto-apply
+        res1 = pick_seed_from_ray(
+            obj,
+            scene,
+            (float(blade_center[0]), 0.010, float(blade_center[2])),
+            (0.0, -1.0, 0.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        res2 = pick_seed_from_ray(
+            obj,
+            scene,
+            (-0.012, float(hair_center[1]), float(hair_center[2])),
+            (1.0, 0.0, 0.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res1.hit and res2.hit)
+        self.assertTrue(obj.printguard.thickening_pending)
+        self.assertTrue(all(not r.enabled for r in obj.printguard.regions))
+        self.assertIsNone(obj.data.shape_keys)
+
+        # 1. Mutating thickness settings must NOT auto-apply deformation
+        reg = obj.printguard.regions[obj.printguard.active_region_index]
+        with _op_override(obj):
+            reg.thickness_mode = "ADDITIVE"
+            reg.delta_thickness_mm = 1.2
+            reg.smooth_iterations = 4
+            reg.miter_clamp = 2.0
+        self.assertTrue(obj.printguard.thickening_pending)
+        self.assertIsNone(obj.data.shape_keys)
+
+        # 2. Clicking Apply commits the pending settings and clears pending flag
+        with _op_override(obj):
+            res_apply = bpy.ops.printguard.apply_thickening()
+        self.assertEqual(res_apply, {"FINISHED"})
+        self.assertFalse(obj.printguard.thickening_pending)
+        pg_sk = obj.data.shape_keys.key_blocks["PrintGuard"]
+        applied_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+        pg_sk.data.foreach_get("co", applied_co)
+        disp_applied_mm = np.linalg.norm(applied_co.reshape((-1, 3)) - base_verts, axis=1) * 1000.0
+        self.assertGreater(float(np.mean(disp_applied_mm[hair_idx])), 0.40)
+
+        # 2b. Clicking a 3rd new area (cape) after Apply highlights ONLY until Apply is pressed
+        cape_idx = np.array(groups["cape"], dtype=np.int32)
+        cape_center = np.mean(base_verts[cape_idx], axis=0)
+        res3 = pick_seed_from_ray(
+            obj,
+            scene,
+            (float(cape_center[0]), -0.015, float(cape_center[2])),
+            (0.0, 1.0, 0.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res3.hit)
+        self.assertFalse(obj.printguard.regions[2].enabled)
+        self.assertTrue(obj.printguard.thickening_pending)
+        after_new_pick_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+        pg_sk.data.foreach_get("co", after_new_pick_co)
+        self.assertTrue(np.allclose(applied_co, after_new_pick_co, atol=1e-7))
+
+        # 3. Clicking Remove clears ALL thickening across all regions while keeping seeds
+        with _op_override(obj):
+            res_rem = bpy.ops.printguard.remove_thickening()
+        self.assertEqual(res_rem, {"FINISHED"})
+        self.assertFalse(obj.printguard.thickening_pending)
+        removed_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+        pg_sk.data.foreach_get("co", removed_co)
+        disp_removed_mm = np.linalg.norm(removed_co.reshape((-1, 3)) - base_verts, axis=1) * 1000.0
+        self.assertLess(float(np.max(disp_removed_mm)), 1e-5)
+        self.assertTrue(all(not r.enabled for r in obj.printguard.regions))
+        self.assertGreater(len(get_region_seeds(obj.printguard.regions[0])), 0)
+        self.assertGreater(len(get_region_seeds(obj.printguard.regions[1])), 0)
+
+        # 4. Clicking Apply after Remove re-enables the active region and applies thickening
+        with _op_override(obj):
+            obj.printguard.active_region_index = 1
+            reg.thickness_mode = "MIN_FLOOR"
+            reg.target_thickness_mm = 1.4
+            bpy.ops.printguard.apply_thickening()
+        self.assertTrue(reg.enabled)
+        reapplied_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+        pg_sk.data.foreach_get("co", reapplied_co)
+        disp_re_mm = np.linalg.norm(reapplied_co.reshape((-1, 3)) - base_verts, axis=1) * 1000.0
+        self.assertGreater(float(np.mean(disp_re_mm[hair_idx])), 0.30)
+
+        # 5. Active Region Controls panel draws both Apply and Remove buttons
+        drawn_ops: list[str] = []
+
+        class _LayoutRec:
+            def __init__(self):
+                self.scale_y = 1.0
+                self.alert = False
+                self.enabled = True
+
+            def box(self):
+                return self
+
+            def row(self, align=False):
+                return self
+
+            def column(self, align=False):
+                return self
+
+            def label(self, **_kw):
+                return None
+
+            def prop(self, *_a, **_kw):
+                return None
+
+            def separator(self):
+                return None
+
+            def operator(self, op_id, **_kw):
+                drawn_ops.append(op_id)
+                return self
+
+        inst = type("_PanelStub", (), {"layout": _LayoutRec()})()
+        ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+        PG_PT_active_region.draw(inst, ctx)
+        self.assertIn("printguard.apply_thickening", drawn_ops)
+        self.assertIn("printguard.remove_thickening", drawn_ops)
+
+    def test_19_smart_click_limit_toggle_and_caution_taper(self) -> None:
+        """Verify Smart Click Danger/Safe limit toggle, graded section highlights, and taper."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import get_region_seeds
+        from printguard.ui.panels import PG_PT_active_region, PG_PT_regions, PG_PT_setup_analysis
+        from printguard.viewport.overlay import COLOR_ATTR_NAME
+
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        pg_scene.printer_preset = "RESIN_SLA"
+
+        obj = _build_stepped_three_zone_mesh("ThreeZoneStrip")
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None and entry.thickness_mm is not None
+        base_verts = entry.graph.verts.copy()
+        xs_vert_mm = base_verts[:, 0] * 1000.0
+        danger_idx = np.flatnonzero(
+            (xs_vert_mm >= 0.4) & (xs_vert_mm <= 3.6) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        caution_idx = np.flatnonzero(
+            (xs_vert_mm >= 4.9) & (xs_vert_mm <= 7.6) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        safe_idx = np.flatnonzero(
+            (xs_vert_mm >= 9.0) & (xs_vert_mm <= 12.5) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        self.assertGreater(len(danger_idx), 4)
+        self.assertGreater(len(caution_idx), 4)
+        self.assertGreater(len(safe_idx), 4)
+        self.assertLess(float(np.max(entry.thickness_mm[danger_idx])), pg_scene.danger_mm)
+        self.assertGreaterEqual(float(np.min(entry.thickness_mm[caution_idx])), pg_scene.danger_mm)
+        self.assertLess(float(np.max(entry.thickness_mm[caution_idx])), pg_scene.safe_mm)
+        self.assertGreater(float(np.min(entry.thickness_mm[safe_idx])), pg_scene.safe_mm)
+
+        # 0. Baseline THICKNESS graded section colors right after analyze_fragility
+        ca = obj.data.color_attributes[COLOR_ATTR_NAME]
+        cols_thick = np.empty(len(base_verts) * 4, dtype=np.float32)
+        ca.data.foreach_get("color", cols_thick)
+        cols_thick = cols_thick.reshape((-1, 4))
+        self.assertGreater(
+            float(np.mean(cols_thick[danger_idx, 0] - cols_thick[danger_idx, 1])), 0.40
+        )
+        self.assertGreater(float(np.mean(cols_thick[caution_idx, 0])), 0.35)
+        self.assertGreater(float(np.mean(cols_thick[caution_idx, 1])), 0.25)
+
+        # 1. Default flood limit = DANGER: floods < danger_mm and gates out Caution/Safe
+        self.assertEqual(pg_scene.smart_click_limit, "DANGER")
+        res_danger = pick_seed_from_ray(
+            obj,
+            scene,
+            (0.0015, 0.0, 0.005),
+            (0.0, 0.0, -1.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res_danger.hit)
+        reg_danger = obj.printguard.regions[0]
+        seeds_danger = get_region_seeds(reg_danger)
+        self.assertTrue(reg_danger.thicken_threshold_enabled)
+        self.assertAlmostEqual(reg_danger.thicken_threshold_mm, pg_scene.danger_mm, places=4)
+        self.assertFalse(reg_danger.caution_taper_enabled)
+        self.assertTrue(all(entry.thickness_mm[s] < pg_scene.danger_mm for s in seeds_danger))
+        self.assertEqual(len(set(seeds_danger) & set(caution_idx.tolist())), 0)
+        assert entry.last_selection_weights is not None
+        w_danger = entry.last_selection_weights.copy()
+        self.assertGreater(int(np.sum(w_danger[danger_idx] > 0.01)), 0)
+        self.assertEqual(int(np.sum(w_danger[caution_idx] > 0.01)), 0)
+        self.assertEqual(int(np.sum(w_danger[safe_idx] > 0.01)), 0)
+
+        # 2. Switch flood limit to SAFE: floods < safe_mm, grabs Caution & enables Caution Taper
+        pg_scene.smart_click_limit = "SAFE"
+        res_safe = pick_seed_from_ray(
+            obj,
+            scene,
+            (0.0015, 0.0, 0.005),
+            (0.0, 0.0, -1.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res_safe.hit)
+        reg_safe = obj.printguard.regions[1]
+        seeds_safe = get_region_seeds(reg_safe)
+        self.assertFalse(reg_safe.thicken_threshold_enabled)
+        self.assertTrue(reg_safe.caution_taper_enabled)
+        self.assertGreater(len(seeds_safe), len(seeds_danger))
+        self.assertGreater(len(set(seeds_safe) & set(caution_idx.tolist())), 0)
+        self.assertEqual(len(set(seeds_safe) & set(safe_idx.tolist())), 0)
+        w_safe = entry.last_selection_weights.copy()
+        self.assertGreater(int(np.sum(w_safe > 0.01)), int(np.sum(w_danger > 0.01)))
+        self.assertGreater(int(np.sum(w_safe[caution_idx] > 0.01)), 0)
+        self.assertEqual(int(np.sum(w_safe[safe_idx] > 0.01)), 0)
+
+        # 3. Graded section colors in SELECTION_MASK (using baseline thickness grades)
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "SELECTION_MASK"
+            reg_safe.spread_mm = 2.0
+            reg_safe.falloff_mm = 1.0
+        cols_sel = np.empty(len(base_verts) * 4, dtype=np.float32)
+        ca.data.foreach_get("color", cols_sel)
+        cols_sel = cols_sel.reshape((-1, 4))
+        # Danger is blue/cyan (B > R), Caution is amber/gold (R > B)
+        self.assertGreater(
+            float(np.mean(cols_sel[danger_idx, 2] - cols_sel[danger_idx, 0])), 0.45
+        )
+        self.assertGreater(
+            float(np.mean(cols_sel[caution_idx, 0] - cols_sel[caution_idx, 2])), 0.15
+        )
+
+        # 4. Taper curve/span updates preview & pending flag WITHOUT mutating PrintGuard mesh
+        self.assertIsNone(obj.data.shape_keys)
+        cols_before_taper = np.empty(len(base_verts) * 4, dtype=np.float32)
+        ca.data.foreach_get("color", cols_before_taper)
+        with _op_override(obj):
+            reg_safe.target_thickness_mm = 1.4
+            reg_safe.caution_taper_curve = "LINEAR"
+            reg_safe.caution_taper_span = 0.25
+        cols_after_taper = np.empty(len(base_verts) * 4, dtype=np.float32)
+        ca.data.foreach_get("color", cols_after_taper)
+        self.assertFalse(np.allclose(cols_before_taper, cols_after_taper, atol=1e-4))
+        with _op_override(obj):
+            reg_safe.caution_taper_span = 0.90
+        self.assertTrue(obj.printguard.thickening_pending)
+        self.assertIsNone(obj.data.shape_keys)
+
+        # 5. Apply thickening commits Caution taper: Danger > Caution > Safe == 0, 0 flipped faces
+        with _op_override(obj):
+            bpy.ops.printguard.apply_thickening()
+        self.assertFalse(obj.printguard.thickening_pending)
+        sk_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+        obj.data.shape_keys.key_blocks["PrintGuard"].data.foreach_get("co", sk_co)
+        disp_mm = np.linalg.norm(sk_co.reshape((-1, 3)) - base_verts, axis=1) * 1000.0
+        d_disp = float(np.mean(disp_mm[danger_idx]))
+        c_disp = float(np.mean(disp_mm[caution_idx]))
+        s_disp = float(np.max(disp_mm[safe_idx]))
+        self.assertGreater(d_disp, 0.25)
+        self.assertGreater(c_disp, 0.01)
+        self.assertGreater(d_disp, c_disp)
+        self.assertLess(s_disp, 1e-4)
+        self.assertEqual(int(obj.printguard.last_flipped_faces), 0)
+
+        # 6. Manual Safe threshold edit syncs hidden caution_mm and keeps Apply-only behavior
+        with _op_override(obj):
+            pg_scene.safe_mm = 1.35
+        self.assertAlmostEqual(pg_scene.caution_mm, 1.35, places=4)
+        self.assertTrue(obj.printguard.thickening_pending)
+
+        # 7. UI panels draw smart_click_limit, section legend, and Caution Zone Taper controls
+        class _LayoutRecorder:
+            def __init__(self, props=None):
+                self.props = props if props is not None else []
+                self.scale_x = 1.0
+                self.scale_y = 1.0
+                self.alert = False
+                self.enabled = True
+
+            def box(self):
+                return _LayoutRecorder(self.props)
+
+            def row(self, align=False):
+                return _LayoutRecorder(self.props)
+
+            def column(self, align=False):
+                return _LayoutRecorder(self.props)
+
+            def label(self, **_kw):
+                return None
+
+            def prop(self, _data, prop_name, **_kw):
+                self.props.append(prop_name)
+
+            def operator(self, *_a, **_kw):
+                return self
+
+            def template_list(self, *_a, **_kw):
+                return None
+
+            def separator(self):
+                return None
+
+        def _draw_props(panel_cls) -> list[str]:
+            rec = _LayoutRecorder()
+            inst = type("_PanelStub", (), {"layout": rec})()
+            ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+            panel_cls.draw(inst, ctx)
+            return rec.props
+
+        self.assertIn("smart_click_limit", _draw_props(PG_PT_regions))
+        active_props = _draw_props(PG_PT_active_region)
+        self.assertIn("caution_taper_enabled", active_props)
+        self.assertIn("caution_taper_curve", active_props)
+        self.assertIn("caution_taper_span", active_props)
+        setup_props = _draw_props(PG_PT_setup_analysis)
+        self.assertIn("heatmap_mode", setup_props)
+
+    def test_20_pick_threshold_from_model_click(self) -> None:
+        """Verify clicking on the model fills Max Thickness and keeps Apply-only behavior."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import (
+            pick_seed_from_ray,
+            pick_threshold_from_world_ray,
+            sample_thickness_from_world_ray,
+        )
+        from printguard.operators.selection_ops import reset_pick_mode_state
+        from printguard.state.properties import (
+            is_threshold_pick_stop_requested,
+            set_threshold_pick_mode_active,
+        )
+        from printguard.ui.panels import PG_PT_active_region
+        from printguard.viewport.overlay import COLOR_ATTR_NAME
+
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        pg_scene.printer_preset = "RESIN_SLA"
+
+        obj = _build_stepped_three_zone_mesh("ThresholdPickStrip")
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None and entry.thickness_mm is not None
+        base_verts = entry.graph.verts.copy()
+
+        # Seed across Danger + Caution + Safe so threshold updates visibly gate the mask preview
+        pg_scene.smart_click_limit = "SAFE"
+        res_pick = pick_seed_from_ray(
+            obj,
+            scene,
+            (0.0015, 0.0, 0.005),
+            (0.0, 0.0, -1.0),
+            mode="NEW",
+            smart_click=True,
+        )
+        self.assertTrue(res_pick.hit)
+        reg = obj.printguard.regions[0]
+        reg.caution_taper_enabled = False
+        reg.thicken_threshold_enabled = False
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "SELECTION_MASK"
+            bpy.ops.printguard.apply_thickening()
+
+        pg_sk = obj.data.shape_keys.key_blocks["PrintGuard"]
+        sk_before = np.empty(len(base_verts) * 3, dtype=np.float32)
+        pg_sk.data.foreach_get("co", sk_before)
+
+        ca = obj.data.color_attributes[COLOR_ATTR_NAME]
+        cols_before = np.empty(len(base_verts) * 4, dtype=np.float32)
+        ca.data.foreach_get("color", cols_before)
+
+        try:
+            # 1. Hover sampler reads accurate baseline thickness on hit and None on miss
+            hit_caution = sample_thickness_from_world_ray(
+                obj, scene, (0.0065, 0.0, 0.005), (0.0, 0.0, -1.0)
+            )
+            self.assertIsNotNone(hit_caution)
+            assert hit_caution is not None
+            self.assertAlmostEqual(hit_caution[1], 0.90, delta=0.05)
+
+            miss_hover = sample_thickness_from_world_ray(
+                obj, scene, (0.050, 0.0, 0.005), (0.0, 0.0, -1.0)
+            )
+            self.assertIsNone(miss_hover)
+
+            # 2. Clicking ~0.90 mm Caution zone auto-enables Only Thicken Below and fills Max (mm)
+            res_thresh = pick_threshold_from_world_ray(
+                obj, scene, (0.0065, 0.0, 0.005), (0.0, 0.0, -1.0)
+            )
+            self.assertTrue(res_thresh.hit)
+            self.assertTrue(reg.thicken_threshold_enabled)
+            self.assertAlmostEqual(res_thresh.sampled_thickness_mm, 0.90, delta=0.05)
+            self.assertAlmostEqual(
+                reg.thicken_threshold_mm, res_thresh.applied_threshold_mm, places=4
+            )
+            self.assertTrue(obj.printguard.thickening_pending)
+
+            # PrintGuard shape key must NOT be modified until Apply is pressed
+            sk_after_sample = np.empty(len(base_verts) * 3, dtype=np.float32)
+            pg_sk.data.foreach_get("co", sk_after_sample)
+            self.assertTrue(np.allclose(sk_before, sk_after_sample, atol=1e-7))
+
+            # 3. Clicking ~0.35 mm Danger zone refills Max (mm) and updates live mask preview
+            res_thin = pick_threshold_from_world_ray(
+                obj, scene, (0.0015, 0.0, 0.005), (0.0, 0.0, -1.0)
+            )
+            self.assertTrue(res_thin.hit)
+            self.assertAlmostEqual(reg.thicken_threshold_mm, 0.35, delta=0.05)
+            cols_after_thin = np.empty(len(base_verts) * 4, dtype=np.float32)
+            ca.data.foreach_get("color", cols_after_thin)
+            self.assertFalse(np.allclose(cols_before, cols_after_thin, atol=1e-4))
+
+            # 4. Clicking empty space returns hit=False and preserves current Max (mm)
+            prev_val = float(reg.thicken_threshold_mm)
+            res_miss = pick_threshold_from_world_ray(
+                obj, scene, (0.050, 0.0, 0.005), (0.0, 0.0, -1.0)
+            )
+            self.assertFalse(res_miss.hit)
+            self.assertAlmostEqual(reg.thicken_threshold_mm, prev_val, places=5)
+
+            # 5. Manual number input or unchecking while armed signals picker stop
+            set_threshold_pick_mode_active(True)
+            with _op_override(obj):
+                reg.thicken_threshold_mm = 0.75
+            self.assertTrue(is_threshold_pick_stop_requested())
+
+            set_threshold_pick_mode_active(True)
+            with _op_override(obj):
+                reg.thicken_threshold_enabled = False
+            self.assertTrue(is_threshold_pick_stop_requested())
+
+            # 6. UI panel draws printguard.pick_threshold alongside Only Thicken Below props
+            drawn_props: list[str] = []
+            drawn_ops: list[str] = []
+
+            class _LayoutRec:
+                def __init__(self):
+                    self.scale_x = 1.0
+                    self.scale_y = 1.0
+                    self.alert = False
+                    self.enabled = True
+
+                def box(self):
+                    return self
+
+                def row(self, align=False):
+                    return self
+
+                def column(self, align=False):
+                    return self
+
+                def label(self, **_kw):
+                    return None
+
+                def prop(self, _d, prop_name, **_kw):
+                    drawn_props.append(prop_name)
+
+                def operator(self, op_id, **_kw):
+                    drawn_ops.append(op_id)
+                    return self
+
+                def separator(self):
+                    return None
+
+            inst = type("_PanelStub", (), {"layout": _LayoutRec()})()
+            ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+            PG_PT_active_region.draw(inst, ctx)
+            self.assertIn("thicken_threshold_enabled", drawn_props)
+            self.assertIn("thicken_threshold_mm", drawn_props)
+            self.assertIn("printguard.pick_threshold", drawn_ops)
+        finally:
+            reset_pick_mode_state()
+
+    def test_21_delete_region_clears_selection_mask_artifacts(self) -> None:
+        """Verify deleting regions removes selection mask artifacts across all modes."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import get_region_seeds
+        from printguard.viewport.overlay import COLOR_ATTR_NAME, update_heatmap_overlay
+
+        def _read_colors(mesh_obj) -> np.ndarray:
+            ca = mesh_obj.data.color_attributes.get(COLOR_ATTR_NAME)
+            self.assertIsNotNone(ca)
+            assert ca is not None
+            arr = np.empty(len(mesh_obj.data.vertices) * 4, dtype=np.float32)
+            ca.data.foreach_get("color", arr)
+            return arr.reshape((len(mesh_obj.data.vertices), 4))
+
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        pg_scene.printer_preset = "RESIN_SLA"
+
+        # 1. PG_OT_region_remove test on 2-region mesh
+        obj, groups = build_synthetic_miniature("DeleteArtifactMini")
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+            pg_scene.heatmap_mode = "THICKNESS"
+            pure_thick_cols = _read_colors(obj)
+            pg_scene.heatmap_mode = "SUPPORT_RISK"
+            pure_risk_cols = _read_colors(obj)
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None
+        base_v = entry.graph.verts
+        blade_c = np.mean(base_v[groups["blade"]], axis=0)
+        hair_c = np.mean(base_v[groups["hair"]], axis=0)
+
+        res1 = pick_seed_from_ray(
+            obj, scene, (float(blade_c[0]), 0.010, float(blade_c[2])), (0.0, -1.0, 0.0), mode="NEW"
+        )
+        res2 = pick_seed_from_ray(
+            obj, scene, (-0.012, float(hair_c[1]), float(hair_c[2])), (1.0, 0.0, 0.0), mode="NEW"
+        )
+        self.assertTrue(res1.hit and res2.hit)
+        self.assertEqual(len(obj.printguard.regions), 2)
+
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "SELECTION_MASK"
+        hair_mask_cols = _read_colors(obj)
+        # Active Region 2 (hair) has cyan/blue highlight on hair vertices
+        self.assertGreater(float(np.mean(hair_mask_cols[groups["hair"], 2])), 0.70)
+
+        # Delete Region 2 -> switches cleanly to Region 1 (blade), hair becomes slate
+        with _op_override(obj):
+            self.assertEqual(bpy.ops.printguard.region_remove(), {"FINISHED"})
+        self.assertEqual(len(obj.printguard.regions), 1)
+        after_first_rm = _read_colors(obj)
+        self.assertLess(float(np.max(after_first_rm[groups["hair"], 2])), 0.35)
+
+        # Delete final Region 1 -> selection state wiped, SELECTION_MASK is flat slate,
+        # THICKNESS and SUPPORT_RISK match pure un-dimmed baseline heatmaps bit-for-bit
+        with _op_override(obj):
+            self.assertEqual(bpy.ops.printguard.region_remove(), {"FINISHED"})
+        self.assertEqual(len(obj.printguard.regions), 0)
+        self.assertIsNone(entry.last_selection_weights)
+        self.assertIsNone(entry.last_seed_indices)
+
+        mask_empty = _read_colors(obj)
+        self.assertLess(float(np.max(np.abs(mask_empty[:, :3] - mask_empty[0:1, :3]))), 1e-4)
+
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "THICKNESS"
+        self.assertTrue(np.allclose(_read_colors(obj), pure_thick_cols, atol=1e-5))
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "SUPPORT_RISK"
+        self.assertTrue(np.allclose(_read_colors(obj), pure_risk_cols, atol=1e-5))
+
+        # 2. Defensive guard: stale cached weights/seeds with 0 regions are scrubbed on mode switch
+        entry.last_selection_weights = np.ones(len(obj.data.vertices), dtype=np.float32)
+        entry.last_seed_indices = [0, 1, 2]
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "SELECTION_MASK"
+        self.assertIsNone(entry.last_selection_weights)
+        self.assertIsNone(entry.last_seed_indices)
+        mask_scrubbed = _read_colors(obj)
+        self.assertLess(float(np.max(np.abs(mask_scrubbed[:, :3] - mask_scrubbed[0:1, :3]))), 1e-4)
+        with _op_override(obj):
+            pg_scene.heatmap_mode = "THICKNESS"
+        self.assertTrue(np.allclose(_read_colors(obj), pure_thick_cols, atol=1e-5))
+
+        # 3. PG_OT_delete_highlighted test on 2-region mesh (cape + hair)
+        del_obj, del_groups = build_synthetic_miniature("DeleteHighlightedArtifactMini")
+        with _op_override(del_obj):
+            bpy.ops.printguard.analyze_fragility()
+            pg_scene.heatmap_mode = "SELECTION_MASK"
+
+        del_entry = get_mesh_cache().get_valid(del_obj, scene)
+        assert del_entry is not None
+        d_verts = del_entry.graph.verts
+        cape_c = np.mean(d_verts[del_groups["cape"]], axis=0)
+        d_hair_c = np.mean(d_verts[del_groups["hair"]], axis=0)
+
+        pick_seed_from_ray(
+            del_obj,
+            scene,
+            (float(cape_c[0]), -0.012, float(cape_c[2])),
+            (0.0, 1.0, 0.0),
+            mode="NEW",
+        )
+        pick_seed_from_ray(
+            del_obj,
+            scene,
+            (-0.012, float(d_hair_c[1]), float(d_hair_c[2])),
+            (1.0, 0.0, 0.0),
+            mode="NEW",
+        )
+        self.assertEqual(len(del_obj.printguard.regions), 2)
+
+        # Delete active hair region -> surviving cape region keeps clean seeds & mask
+        with _op_override(del_obj):
+            self.assertEqual(bpy.ops.printguard.delete_highlighted(cap_holes=True), {"FINISHED"})
+        self.assertEqual(len(del_obj.printguard.regions), 1)
+        self.assertGreater(len(get_region_seeds(del_obj.printguard.regions[0])), 0)
+
+        # Delete final cape region -> selection cleared, THICKNESS & SUPPORT_RISK stay clean
+        with _op_override(del_obj):
+            self.assertEqual(bpy.ops.printguard.delete_highlighted(cap_holes=True), {"FINISHED"})
+        self.assertEqual(len(del_obj.printguard.regions), 0)
+        del_mask_empty = _read_colors(del_obj)
+        self.assertLess(
+            float(np.max(np.abs(del_mask_empty[:, :3] - del_mask_empty[0:1, :3]))), 1e-4
+        )
+
+        # Verify THICKNESS and SUPPORT_RISK match un-masked pure overlay
+        with _op_override(del_obj):
+            pg_scene.heatmap_mode = "THICKNESS"
+        got_thick = _read_colors(del_obj)
+        update_heatmap_overlay(del_obj, scene, selection_weights=None, seed_indices=None)
+        self.assertTrue(np.allclose(got_thick, _read_colors(del_obj), atol=1e-5))
+
+        with _op_override(del_obj):
+            pg_scene.heatmap_mode = "SUPPORT_RISK"
+        got_risk = _read_colors(del_obj)
+        update_heatmap_overlay(del_obj, scene, selection_weights=None, seed_indices=None)
+        self.assertTrue(np.allclose(got_risk, _read_colors(del_obj), atol=1e-5))
+
+    def test_22_caution_taper_dials_and_transition_smooth(self) -> None:
+        """Verify taper unlock, Caution taper curves/span at default target=safe, and smoothing."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        pg_scene.printer_preset = "RESIN_SLA"
+
+        obj = _build_stepped_three_zone_mesh("TaperSmoothStrip")
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None and entry.thickness_mm is not None
+        base_verts = entry.graph.verts.copy()
+        xs_mm = base_verts[:, 0] * 1000.0
+        danger_idx = np.flatnonzero(
+            (xs_mm >= 0.4) & (xs_mm <= 3.6) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        caution_idx = np.flatnonzero(
+            (xs_mm >= 4.9) & (xs_mm <= 7.6) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        safe_idx = np.flatnonzero(
+            (xs_mm >= 9.0) & (xs_mm <= 12.5) & (np.abs(base_verts[:, 1]) < 0.0012)
+        )
+        in_strip_e = (np.abs(base_verts[entry.graph.edge_src, 1]) < 0.0012) & (
+            np.abs(base_verts[entry.graph.indices, 1]) < 0.0012
+        )
+
+        # 1. Start in Below Danger smart-click mode -> Only Thicken Below defaults to danger_mm
+        pg_scene.smart_click_limit = "DANGER"
+        res_pick = pick_seed_from_ray(
+            obj, scene, (0.0015, 0.0, 0.005), (0.0, 0.0, -1.0), mode="NEW", smart_click=True
+        )
+        self.assertTrue(res_pick.hit)
+        reg = obj.printguard.regions[0]
+        self.assertTrue(reg.thicken_threshold_enabled)
+        self.assertAlmostEqual(reg.thicken_threshold_mm, pg_scene.danger_mm, places=4)
+
+        # Widen spread so it spans Danger -> Caution -> Safe, then enable Caution Zone Taper
+        with _op_override(obj):
+            reg.spread_mm = 10.0
+            reg.falloff_mm = 2.0
+            reg.caution_taper_enabled = True
+
+        # Enabling Caution Taper automatically clears the Danger-level cap and unlocks Caution
+        self.assertFalse(reg.thicken_threshold_enabled)
+        assert entry.last_selection_weights is not None
+        self.assertGreater(int(np.sum(entry.last_selection_weights[caution_idx] > 0.01)), 0)
+        self.assertEqual(int(np.sum(entry.last_selection_weights[safe_idx] > 0.01)), 0)
+
+        def _apply_and_measure_mm() -> tuple[np.ndarray, float]:
+            with _op_override(obj):
+                bpy.ops.printguard.apply_thickening()
+            sk_co = np.empty(len(base_verts) * 3, dtype=np.float32)
+            sk_verts = sk_co.reshape((-1, 3))
+            obj.data.shape_keys.key_blocks["PrintGuard"].data.foreach_get("co", sk_co)
+            disp_mm = np.linalg.norm(sk_verts - base_verts, axis=1) * 1000.0
+            strip_jump = float(
+                np.max(
+                    np.abs(
+                        disp_mm[entry.graph.edge_src[in_strip_e]]
+                        - disp_mm[entry.graph.indices[in_strip_e]]
+                    )
+                )
+            )
+            return disp_mm, strip_jump
+
+        # 2. At default target_thickness_mm == safe_mm, curves & span produce distinct Caution lifts
+        self.assertAlmostEqual(reg.target_thickness_mm, pg_scene.safe_mm, places=4)
+        with _op_override(obj):
+            reg.caution_taper_curve = "EASE_OUT"
+            reg.caution_taper_span = 1.0
+            reg.smooth_iterations = 2
+        disp_ease_out, _ = _apply_and_measure_mm()
+        c_ease_out = float(np.mean(disp_ease_out[caution_idx]))
+
+        with _op_override(obj):
+            reg.caution_taper_curve = "EASE_IN"
+        disp_ease_in, _ = _apply_and_measure_mm()
+        c_ease_in = float(np.mean(disp_ease_in[caution_idx]))
+
+        with _op_override(obj):
+            reg.caution_taper_curve = "SMOOTHSTEP"
+            reg.caution_taper_span = 0.25
+        disp_span_low, _ = _apply_and_measure_mm()
+        c_span_low = float(np.mean(disp_span_low[caution_idx]))
+
+        self.assertGreater(c_ease_out, 0.10)
+        self.assertGreater(c_ease_in, 0.03)
+        self.assertGreater(c_ease_out - c_ease_in, 0.05)
+        self.assertGreater(c_ease_in, c_span_low)
+        self.assertLess(float(np.max(disp_ease_out[safe_idx])), 1e-4)
+        self.assertEqual(int(obj.printguard.last_flipped_faces), 0)
+
+        # 3. Transition Smooth significantly reduces transition step across Danger->Caution->Safe
+        with _op_override(obj):
+            reg.caution_taper_curve = "SMOOTHSTEP"
+            reg.caution_taper_span = 1.0
+            reg.smooth_iterations = 0
+        disp_s0, strip_jump_s0 = _apply_and_measure_mm()
+
+        with _op_override(obj):
+            reg.smooth_iterations = 14
+        disp_s14, strip_jump_s14 = _apply_and_measure_mm()
+
+        print(
+            f"[test_22] ease_out={c_ease_out:.4f} ease_in={c_ease_in:.4f} "
+            f"span0.25={c_span_low:.4f} | danger_s0={np.mean(disp_s0[danger_idx]):.4f} "
+            f"danger_s14={np.mean(disp_s14[danger_idx]):.4f} "
+            f"strip_jump_s0={strip_jump_s0:.4f} -> strip_jump_s14={strip_jump_s14:.4f} "
+            f"flips={obj.printguard.last_flipped_faces}"
+        )
+        self.assertLess(strip_jump_s14, strip_jump_s0 * 0.75)
+        self.assertGreater(float(np.mean(disp_s14[danger_idx])), 0.25)
+        self.assertLess(float(np.max(disp_s14[safe_idx])), 1e-4)
+        self.assertEqual(int(obj.printguard.last_flipped_faces), 0)
+
+    def test_23_selection_and_feather_retroactively_apply_to_all_region_selections(self) -> None:
+        """Selection & Feather changes (Crease Barrier, Spread, Falloff) apply to all clicks."""
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import (
+            get_region_seeds,
+            get_region_selection_history,
+        )
+
+        # Build clean manifold dual L-brackets via grid extrusion so both legs are 0.35 mm thick
+        bm = bmesh.new()
+        xs_m = (0.0, 0.001, 0.002, 0.003, 0.004, 0.00435)
+        for y_off_m in (0.0, 0.015):
+            m_tmp = bmesh.new()
+            bmesh.ops.create_grid(m_tmp, x_segments=5, y_segments=4, size=0.002)
+            # Map grid X symmetrically from [-0.002, 0.002] to xs_m so rightmost strip is 0.35 mm
+            x_bins = sorted({round(v.co.x, 7) for v in m_tmp.verts})
+            for v in m_tmp.verts:
+                xi = min(range(len(x_bins)), key=lambda i: abs(v.co.x - x_bins[i]))
+                v.co.x = xs_m[xi]
+                v.co.y = v.co.y + y_off_m
+                v.co.z = 0.0
+            ret_up = bmesh.ops.extrude_face_region(m_tmp, geom=list(m_tmp.faces))
+            top_v = [g for g in ret_up["geom"] if isinstance(g, bmesh.types.BMVert)]
+            for v in top_v:
+                v.co.z = 0.00035
+            bmesh.ops.recalc_face_normals(m_tmp, faces=list(m_tmp.faces))
+            top_right_faces = [
+                f
+                for f in m_tmp.faces
+                if f.normal.z > 0.9 and f.calc_center_median().x > 0.00405
+            ]
+            for step_z in (0.001, 0.001, 0.001, 0.001):
+                ret_arm = bmesh.ops.extrude_face_region(m_tmp, geom=top_right_faces)
+                arm_v = [g for g in ret_arm["geom"] if isinstance(g, bmesh.types.BMVert)]
+                for v in arm_v:
+                    v.co.z += step_z
+                top_right_faces = [
+                    g for g in ret_arm["geom"] if isinstance(g, bmesh.types.BMFace)
+                ]
+            bmesh.ops.recalc_face_normals(m_tmp, faces=list(m_tmp.faces))
+            tmp_mesh = bpy.data.meshes.new("_TmpBracket")
+            m_tmp.to_mesh(tmp_mesh)
+            m_tmp.free()
+            bm.from_mesh(tmp_mesh)
+            bpy.data.meshes.remove(tmp_mesh)
+
+        bm.normal_update()
+        mesh = bpy.data.meshes.new("DualBracketMesh")
+        bm.to_mesh(mesh)
+        bm.free()
+        obj = bpy.data.objects.new("DualBracket", mesh)
+        bpy.context.scene.collection.objects.link(obj)
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+
+        scene = bpy.context.scene
+        pg_scene = scene.printguard
+        pg_scene.printer_preset = "RESIN_SLA"
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None and entry.thickness_mm is not None
+        verts_m = entry.graph.verts
+        b1_mask = verts_m[:, 1] < 0.0075
+        b2_mask = ~b1_mask
+        arm_seed_mask = verts_m[:, 2] > 0.0010
+
+        # 1. Click Selection 1 on Bracket 1 horizontal leg (NEW) and Selection 2 on Bracket 2 (ADD)
+        #    with Crease Barrier OFF -> BOTH flood across their 90-deg creases up the vertical arms
+        res1 = pick_seed_from_ray(
+            obj, scene, (0.0015, 0.0, 0.005), (0.0, 0.0, -1.0), mode="NEW", smart_click=True
+        )
+        res2 = pick_seed_from_ray(
+            obj, scene, (0.0015, 0.015, 0.005), (0.0, 0.0, -1.0), mode="ADD", smart_click=True
+        )
+        self.assertTrue(res1.hit and res2.hit)
+        reg = obj.printguard.regions[0]
+        self.assertFalse(reg.crease_stop_enabled)
+        self.assertEqual(len(get_region_selection_history(reg)), 2)
+
+        seeds_open = set(get_region_seeds(reg))
+        b1_arm_idx = np.flatnonzero(b1_mask & arm_seed_mask)
+        b2_arm_idx = np.flatnonzero(b2_mask & arm_seed_mask)
+        self.assertTrue(any(int(v) in seeds_open for v in b1_arm_idx))
+        self.assertTrue(any(int(v) in seeds_open for v in b2_arm_idx))
+
+        # 2. Retroactively enable Crease Barrier -> BOTH Selection 1 and Selection 2 shrink behind
+        #    their 90-deg creases even at default spread=4.0, falloff=1.5 (zero leakage, Apply-only)
+        with _op_override(obj):
+            reg.crease_stop_enabled = True
+            reg.crease_angle_deg = 45.0
+        self.assertIsNone(obj.data.shape_keys)
+
+        seeds_creased = set(get_region_seeds(reg))
+        self.assertFalse(any(int(v) in seeds_creased for v in b1_arm_idx))
+        self.assertFalse(any(int(v) in seeds_creased for v in b2_arm_idx))
+        assert entry.last_selection_weights is not None
+        self.assertLess(float(np.max(entry.last_selection_weights[b1_arm_idx])), 1e-5)
+        self.assertLess(float(np.max(entry.last_selection_weights[b2_arm_idx])), 1e-5)
+
+        # 3. Turning Crease Barrier back OFF restores BOTH selections across their creases
+        with _op_override(obj):
+            reg.crease_stop_enabled = False
+        self.assertEqual(set(get_region_seeds(reg)), seeds_open)
+        self.assertGreater(float(np.max(entry.last_selection_weights[b1_arm_idx])), 0.5)
+        self.assertGreater(float(np.max(entry.last_selection_weights[b2_arm_idx])), 0.5)
+
+        # 4. Feather (Spread & Falloff) applies retroactively across ALL clicks (e.g. non-smart)
+        res_m1 = pick_seed_from_ray(
+            obj, scene, (0.0010, 0.0, 0.005), (0.0, 0.0, -1.0), mode="NEW", smart_click=False
+        )
+        res_m2 = pick_seed_from_ray(
+            obj, scene, (0.0010, 0.015, 0.005), (0.0, 0.0, -1.0), mode="ADD", smart_click=False
+        )
+        self.assertTrue(res_m1.hit and res_m2.hit)
+        reg_m = obj.printguard.regions[1]
+        with _op_override(obj):
+            reg_m.spread_mm = 0.5
+            reg_m.falloff_mm = 0.5
+        w_small = entry.last_selection_weights.copy()
+        with _op_override(obj):
+            reg_m.spread_mm = 6.0
+            reg_m.falloff_mm = 2.0
+        w_large = entry.last_selection_weights.copy()
+        self.assertGreater(
+            int(np.sum(w_large[b1_mask] > 0.1)), int(np.sum(w_small[b1_mask] > 0.1))
+        )
+        self.assertGreater(
+            int(np.sum(w_large[b2_mask] > 0.1)), int(np.sum(w_small[b2_mask] > 0.1))
+        )
+
+        # 5. Duplicate copies history; Clear Seeds wipes both seeds and history
+        with _op_override(obj):
+            obj.printguard.active_region_index = 0
+            bpy.ops.printguard.region_duplicate()
+        dup_reg = obj.printguard.regions[obj.printguard.active_region_index]
+        self.assertEqual(len(get_region_selection_history(dup_reg)), 2)
+        with _op_override(obj):
+            bpy.ops.printguard.clear_seeds()
+        self.assertEqual(len(get_region_seeds(dup_reg)), 0)
+        self.assertEqual(len(get_region_selection_history(dup_reg)), 0)
 
 
 def run_all_integration_tests(verbosity: int = 2) -> bool:

@@ -82,7 +82,9 @@ class _PG_AsyncDebugBase(PG_AsyncModalMixin):
             "snapshot": snapshot,
             "entry": entry if not need_analysis else None,
             "need_stack": need_stack,
-            "region_params": _snapshot_region_params(obj.printguard) if need_stack else [],
+            "region_params": (
+                _snapshot_region_params(obj.printguard, pg_scene) if need_stack else []
+            ),
         }
 
     def run_async_worker(self, payload, progress_cb, cancel_event):

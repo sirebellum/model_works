@@ -6,8 +6,8 @@ import bpy
 from bpy.types import Panel, UIList
 
 from ..core.async_jobs import get_job_registry
-from ..core.units import get_object_height_mm, get_object_local_to_mm
 from ..operators.selection_ops import is_pick_mode_active
+from ..state.properties import is_pick_modifier_deferred, is_threshold_pick_mode_active
 
 
 class PG_UL_regions(UIList):
@@ -29,7 +29,7 @@ class PG_UL_regions(UIList):
 
 
 class PG_PT_setup_analysis(Panel):
-    """Setup printer profile, physical scale, fragility analysis, and viewport heatmap."""
+    """Setup printer profile, fragility analysis, and viewport heatmap."""
 
     bl_label = "Setup & Analysis"
     bl_idname = "PG_PT_setup_analysis"
@@ -62,20 +62,6 @@ class PG_PT_setup_analysis(Panel):
             return
 
         pg_obj = obj.printguard
-        _, non_uniform = get_object_local_to_mm(obj, scene)
-        height_mm = get_object_height_mm(obj, scene)
-
-        scale_box = layout.box()
-        row = scale_box.row()
-        row.label(text=f"Physical Height: {height_mm:.2f} mm", icon="EMPTY_SINGLE_ARROW")
-        if non_uniform:
-            warn = scale_box.row()
-            warn.alert = True
-            warn.label(text="Non-uniform scale detected!", icon="ERROR")
-        row = scale_box.row(align=True)
-        row.prop(pg_scene, "target_height_mm", text="Target")
-        row.operator("printguard.set_target_height", text="Scale", icon="FULLSCREEN_ENTER")
-        scale_box.operator("printguard.normalize_scale", icon="OBJECT_ORIGIN")
 
         col = layout.column(align=True)
         col.scale_y = 1.25
@@ -100,6 +86,17 @@ class PG_PT_setup_analysis(Panel):
             toggle=True,
         )
         vis_box.prop(pg_scene, "heatmap_mode")
+        if pg_scene.show_highlighting:
+            if pg_scene.heatmap_mode == "THICKNESS":
+                vis_box.label(
+                    text="Red: Danger | Amber-Yellow: Caution | Green: Safe",
+                    icon="COLOR",
+                )
+            elif pg_scene.heatmap_mode == "SELECTION_MASK":
+                vis_box.label(
+                    text="Cyan: Danger | Amber-Gold: Caution | Green: Safe",
+                    icon="COLOR",
+                )
         vis_box.prop(pg_scene, "show_ghost", icon="GHOST_ENABLED")
 
 
@@ -136,9 +133,15 @@ class PG_PT_regions(Panel):
             )
             hint = layout.row()
             hint.label(text="LMB: New | Shift: Add | Alt: Remove", icon="INFO")
+            if is_pick_modifier_deferred():
+                defer_hint = layout.row()
+                defer_hint.label(text="Edits hidden while Shift/Alt held", icon="HIDE_ON")
         else:
             pick_row.operator("printguard.pick_region", icon="EYEDROPPER")
         layout.prop(pg_scene, "smart_click_flood")
+        if pg_scene.smart_click_flood:
+            flood_row = layout.row(align=True)
+            flood_row.prop(pg_scene, "smart_click_limit", expand=True)
 
         auto_row = layout.row(align=True)
         op_thin = auto_row.operator(
@@ -202,12 +205,10 @@ class PG_PT_active_region(Panel):
         vis_row.prop(
             pg_scene,
             "show_highlighting",
-            text="Hide Highlight" if pg_scene.show_highlighting else "Show Highlight",
+            text="Hide Highlighting" if pg_scene.show_highlighting else "Show Highlighting",
             icon="HIDE_OFF" if pg_scene.show_highlighting else "HIDE_ON",
             toggle=True,
         )
-        vis_row.prop(pg_scene, "heatmap_mode", text="")
-        vis_row.prop(pg_scene, "show_ghost", text="Ghost", icon="GHOST_ENABLED", toggle=True)
 
         sel_box = layout.box()
         sel_box.label(text="Selection & Feather", icon="BRUSH_DATA")
@@ -240,6 +241,41 @@ class PG_PT_active_region(Panel):
         thresh_val = thresh_row.row(align=True)
         thresh_val.enabled = bool(reg.thicken_threshold_enabled)
         thresh_val.prop(reg, "thicken_threshold_mm", text="Max (mm)", slider=True)
+        pick_thresh_active = is_threshold_pick_mode_active()
+        pick_btn = thresh_row.row(align=True)
+        pick_btn.alert = pick_thresh_active
+        pick_btn.operator(
+            "printguard.pick_threshold",
+            text="",
+            icon="CANCEL" if pick_thresh_active else "EYEDROPPER",
+            depress=pick_thresh_active,
+        )
+        if pick_thresh_active:
+            hint_row = thick_box.row()
+            hint_row.label(
+                text="Click model to fill Max (mm) (Esc/RMB cancel)",
+                icon="EYEDROPPER",
+            )
+
+        taper_box = thick_box.box()
+        taper_box.prop(reg, "caution_taper_enabled", text="Caution Zone Taper")
+        if reg.caution_taper_enabled:
+            taper_box.prop(reg, "caution_taper_curve", text="Curve")
+            taper_box.prop(reg, "caution_taper_span", slider=True)
+            d_mm = max(float(pg_scene.danger_mm), 0.0)
+            s_mm = max(float(pg_scene.safe_mm), d_mm)
+            end_mm = d_mm + float(reg.caution_taper_span) * max(s_mm - d_mm, 0.0)
+            taper_box.label(
+                text=f"Smooth taper: {d_mm:.2f} -> {end_mm:.2f} mm",
+                icon="SMOOTHCURVE",
+            )
+            if reg.thicken_threshold_enabled and float(reg.thicken_threshold_mm) < end_mm - 1e-3:
+                cap_row = taper_box.row()
+                cap_row.alert = True
+                cap_row.label(
+                    text=f"Capped at {reg.thicken_threshold_mm:.2f} mm by Only Thicken Below",
+                    icon="ERROR",
+                )
 
         if reg.thickness_mode == "BACKFACE_WEIGHTED":
             thick_box.prop(reg, "direction_bias")
@@ -249,7 +285,16 @@ class PG_PT_active_region(Panel):
 
         thick_box.prop(reg, "smooth_iterations", slider=True)
 
-        pg_scene = context.scene.printguard
+        if pg.thickening_pending:
+            pend_row = thick_box.row()
+            pend_row.alert = True
+            pend_row.label(text="Pending changes — click Apply", icon="INFO")
+
+        act_row = thick_box.row(align=True)
+        act_row.scale_y = 1.15
+        act_row.operator("printguard.apply_thickening", text="Apply", icon="CHECKMARK")
+        act_row.operator("printguard.remove_thickening", text="Remove", icon="TRASH")
+
         adv_box = layout.box()
         adv_icon = "TRIA_DOWN" if pg_scene.show_advanced_tuning else "TRIA_RIGHT"
         adv_box.prop(
@@ -319,6 +364,13 @@ class PG_PT_finalize_export(Panel):
             col.prop(pg_scene, "voxel_size_mm")
             col.prop(pg_scene, "remesh_adaptivity", slider=True)
             col.prop(pg_scene, "decimate_ratio", slider=True)
+        elif pg_obj.last_flipped_faces > 0 or (pg_obj.audit_done and not pg_obj.audit_watertight):
+            warn = box.row()
+            warn.alert = True
+            warn.label(
+                text="Mesh has flipped/open faces — enable Voxel Remesh to repair",
+                icon="ERROR",
+            )
 
         audit_box = layout.box()
         audit_box.operator("printguard.manifold_audit", icon="CHECKMARK")

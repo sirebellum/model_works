@@ -6,6 +6,7 @@ import numpy as np
 
 from printguard.core.deform import (
     RegionParams,
+    compute_caution_taper_weights,
     compute_ledge_jump_mm,
     compute_region_displacement,
     count_flipped_faces,
@@ -536,3 +537,212 @@ def test_thickness_threshold_excludes_bow_while_thickening_bowstring():
         )
         assert float(np.max(per_w[0][bow_mask])) == 0.0
         assert float(np.mean(string_disp_on)) > 0.15, f"{mode}: bowstring should thicken"
+
+
+def test_caution_taper_weights_curves_and_span():
+    """Caution taper curves satisfy boundary conditions, midpoint ordering, and span."""
+    thick = np.array([0.40, 0.70, 0.90, 1.10, 1.50], dtype=np.float32)
+
+    w_off, end_off = compute_caution_taper_weights(
+        thick, danger_mm=0.7, safe_mm=1.1, enabled=False
+    )
+    assert np.allclose(w_off, 1.0)
+    assert np.isclose(end_off, 1.1)
+
+    midpoints: dict[str, float] = {}
+    for curve in ("SMOOTHSTEP", "LINEAR", "EASE_OUT", "EASE_IN"):
+        w, end_mm = compute_caution_taper_weights(
+            thick, danger_mm=0.7, safe_mm=1.1, enabled=True, curve=curve, span=1.0
+        )
+        assert np.isclose(end_mm, 1.1)
+        assert np.allclose(w[:2], 1.0), f"{curve}: Danger and <=danger_mm must be 1.0"
+        assert np.allclose(w[3:], 0.0), f"{curve}: >=safe_mm must be 0.0"
+        assert 0.0 < float(w[2]) < 1.0
+        midpoints[curve] = float(w[2])
+
+    assert midpoints["EASE_OUT"] > midpoints["SMOOTHSTEP"] > midpoints["EASE_IN"]
+    assert np.isclose(midpoints["SMOOTHSTEP"], 0.5, atol=1e-4)
+    assert np.isclose(midpoints["LINEAR"], 0.5, atol=1e-4)
+
+    # Half span ends taper at 0.7 + 0.5 * (1.1 - 0.7) = 0.9 mm
+    w_half, end_half = compute_caution_taper_weights(
+        thick, danger_mm=0.7, safe_mm=1.1, enabled=True, curve="LINEAR", span=0.5
+    )
+    assert np.isclose(end_half, 0.9)
+    assert np.isclose(w_half[1], 1.0)
+    assert np.allclose(w_half[2:], 0.0)
+
+
+def test_caution_taper_smooth_transition_across_modes():
+    """Caution taper smoothly attenuates thickening from Danger through Caution to Safe."""
+    verts, tris = _make_closed_box(12.0, 2.0, 0.35, nx=13, ny=3, nz=3)
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+
+    # Ramp baseline wall thickness across X:
+    # Danger (<0.7): x < -2 -> 0.35 mm
+    # Caution (0.7..1.1): -2 <= x <= 2 -> linear 0.75..1.05 mm
+    # Safe (>=1.1): x > 2 -> 1.50 mm
+    xs = verts[:, 0]
+    danger_m = xs < -2.0 - 1e-4
+    caution_m = (xs >= -2.0 - 1e-4) & (xs <= 2.0 + 1e-4)
+    safe_m = xs > 2.0 + 1e-4
+    caution_u = np.clip((xs - (-2.0)) / 4.0, 0.0, 1.0)
+    thickness = np.where(
+        danger_m,
+        0.35,
+        np.where(caution_m, 0.75 + 0.30 * caution_u, 1.50),
+    ).astype(np.float32)
+
+    full_w = np.ones(verts.shape[0], dtype=np.float32)
+    for mode in ("MIN_FLOOR", "ADDITIVE", "BACKFACE_WEIGHTED", "EDGE_PRESERVING"):
+        reg = RegionParams(
+            name=f"Taper_{mode}",
+            seed_vertices=[0],
+            spread_mm=30.0,
+            falloff_mm=1.0,
+            thickness_mode=mode,
+            target_thickness_mm=1.4,
+            delta_thickness_mm=0.5,
+            smooth_iterations=2,
+            caution_taper_enabled=True,
+            caution_taper_curve="SMOOTHSTEP",
+            caution_taper_span=1.0,
+            caution_danger_mm=0.7,
+            caution_safe_mm=1.1,
+        )
+        deformed, per_w, _ = evaluate_region_stack(
+            graph, thickness, [reg], precomputed_weights=[full_w]
+        )
+        disp = np.linalg.norm(deformed - verts, axis=1)
+        d_mean = float(np.mean(disp[danger_m]))
+        c_early = float(np.mean(disp[caution_m & (xs < -0.5)]))
+        c_late = float(np.mean(disp[caution_m & (xs > 0.5)]))
+        s_max = float(np.max(disp[safe_m]))
+
+        assert d_mean > 0.15, f"{mode}: Danger zone should thicken"
+        assert d_mean > c_early > c_late > 0.0, (
+            f"{mode}: expected monotonic taper across Caution zone, "
+            f"got danger={d_mean:.3f}, early={c_early:.3f}, late={c_late:.3f}"
+        )
+        assert s_max < 1e-6, f"{mode}: Safe zone should have 0 displacement, got {s_max}"
+        assert float(np.max(per_w[0][safe_m])) == 0.0
+        assert count_flipped_faces(graph, deformed) == 0
+
+
+def test_caution_taper_curves_and_span_visible_at_default_safe_target():
+    """Caution taper curves and span produce distinct, non-trivial lifts at default target=safe."""
+    verts, tris = _make_closed_box(12.0, 2.0, 0.35, nx=49, ny=5, nz=3)
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    xs = verts[:, 0]
+    top = verts[:, 2] > 0.1
+    t_ramp = np.where(
+        xs < -2.0,
+        0.35,
+        np.where(xs <= 2.0, 0.70 + 0.40 * (xs + 2.0) / 4.0, 1.50),
+    ).astype(np.float32)
+    safe_m = top & (xs > 2.25)
+    mid_m = top & (xs >= -0.25) & (xs <= 0.25)
+    full_w = np.ones(verts.shape[0], dtype=np.float32)
+
+    mid_disps: dict[str, float] = {}
+    for curve in ("EASE_OUT", "SMOOTHSTEP", "EASE_IN"):
+        reg = RegionParams(
+            name=f"DefaultSafe_{curve}",
+            seed_vertices=[0],
+            spread_mm=30.0,
+            falloff_mm=1.0,
+            thickness_mode="MIN_FLOOR",
+            target_thickness_mm=1.1,
+            smooth_iterations=2,
+            caution_taper_enabled=True,
+            caution_taper_curve=curve,
+            caution_taper_span=1.0,
+            caution_danger_mm=0.7,
+            caution_safe_mm=1.1,
+        )
+        deformed, _, _ = evaluate_region_stack(
+            graph, t_ramp, [reg], precomputed_weights=[full_w]
+        )
+        disp = np.linalg.norm(deformed - verts, axis=1)
+        mid_disps[curve] = float(np.mean(disp[mid_m]))
+        assert float(np.max(disp[safe_m])) < 1e-6
+        assert count_flipped_faces(graph, deformed) == 0
+
+    assert mid_disps["SMOOTHSTEP"] >= 0.08
+    assert mid_disps["EASE_OUT"] > mid_disps["SMOOTHSTEP"] > mid_disps["EASE_IN"]
+    assert (mid_disps["EASE_OUT"] - mid_disps["EASE_IN"]) >= 0.06
+
+    # Narrow span stops thickening well before Safe, producing much less mid-to-late Caution lift
+    late_m = top & (xs >= 0.50) & (xs <= 1.50)
+    span_disps: dict[float, float] = {}
+    for sp in (0.35, 1.0):
+        reg_sp = RegionParams(
+            name=f"Span_{sp}",
+            seed_vertices=[0],
+            spread_mm=30.0,
+            falloff_mm=1.0,
+            thickness_mode="MIN_FLOOR",
+            target_thickness_mm=1.1,
+            smooth_iterations=2,
+            caution_taper_enabled=True,
+            caution_taper_curve="SMOOTHSTEP",
+            caution_taper_span=sp,
+            caution_danger_mm=0.7,
+            caution_safe_mm=1.1,
+        )
+        def_sp, _, _ = evaluate_region_stack(
+            graph, t_ramp, [reg_sp], precomputed_weights=[full_w]
+        )
+        disp_sp = np.linalg.norm(def_sp - verts, axis=1)
+        span_disps[sp] = float(np.mean(disp_sp[late_m]))
+        assert float(np.max(disp_sp[top & (t_ramp >= 0.7 + sp * 0.4 + 1e-4)])) < 1e-6
+    assert span_disps[1.0] > span_disps[0.35] + 0.02
+
+
+def test_transition_smooth_iterations_monotonically_reduce_ledge_jump():
+    """Increasing smooth_iterations progressively lowers transition ledge jump without flips."""
+    verts, tris = _make_closed_box(12.0, 2.0, 0.35, nx=49, ny=5, nz=3)
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    xs = verts[:, 0]
+    top = verts[:, 2] > 0.1
+    t_step = np.where(xs < -1.0, 0.35, np.where(xs <= 2.0, 0.90, 1.50)).astype(np.float32)
+    danger_core = top & (xs < -2.5)
+    safe_m = top & (xs > 2.25)
+    full_w = np.ones(verts.shape[0], dtype=np.float32)
+
+    for taper_on, thresh_on in ((True, False), (False, True)):
+        ledges: list[float] = []
+        for iters in (0, 4, 16):
+            reg = RegionParams(
+                name=f"Smooth_{iters}",
+                seed_vertices=[0],
+                spread_mm=30.0,
+                falloff_mm=1.0,
+                thickness_mode="MIN_FLOOR",
+                target_thickness_mm=1.1,
+                smooth_iterations=iters,
+                thicken_threshold_enabled=thresh_on,
+                thicken_threshold_mm=0.7,
+                caution_taper_enabled=taper_on,
+                caution_taper_curve="SMOOTHSTEP",
+                caution_taper_span=1.0,
+                caution_danger_mm=0.7,
+                caution_safe_mm=1.1,
+            )
+            deformed, per_w, _ = evaluate_region_stack(
+                graph, t_step, [reg], precomputed_weights=[full_w]
+            )
+            disp = np.linalg.norm(deformed - verts, axis=1)
+            above_m = safe_m if taper_on else (top & (xs > -0.9))
+            assert float(np.mean(disp[danger_core])) > 0.30
+            assert float(np.max(disp[above_m])) < 1e-6
+            assert count_flipped_faces(graph, deformed) == 0
+            ledges.append(compute_ledge_jump_mm(graph, verts, deformed, per_w[0]))
+
+        assert ledges[0] > ledges[1] > ledges[2], (
+            f"Expected strictly decreasing ledge jump across iterations (0,4,16), got {ledges}"
+        )
+        assert ledges[2] < ledges[0] * 0.65, (
+            f"Expected strong smoothing reduction at 16 iters, "
+            f"got {ledges[0]:.4f} -> {ledges[2]:.4f}"
+        )

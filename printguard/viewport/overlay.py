@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import bpy
 import gpu
 import numpy as np
@@ -12,12 +14,41 @@ from ..core.thickness import compute_heatmap_colors
 
 COLOR_ATTR_NAME = "PG_ThicknessHeatmap"
 _ATTR_COLOR_TYPE = "VERTEX"  # Blender's View3DShading.color_type identifier for "Attribute"
+_DEFAULT_SOLID_COLOR_TYPE = "MATERIAL"
 _PREV_SHADING_BY_SPACE: dict[int, str] = {}
 
 
 def clear_viewport_shading_cache() -> None:
     """Clear stored per-SpaceView3D shading restoration state."""
     _PREV_SHADING_BY_SPACE.clear()
+
+
+def _iter_view3d_areas():
+    """Yield unique VIEW_3D areas across active windows and screens."""
+    seen: set[int] = set()
+    wm_list = list(getattr(bpy.data, "window_managers", ()))
+    ctx = getattr(bpy, "context", None)
+    ctx_wm = getattr(ctx, "window_manager", None) if ctx is not None else None
+    if ctx_wm is not None and ctx_wm not in wm_list:
+        wm_list.insert(0, ctx_wm)
+    for wm in wm_list:
+        for win in getattr(wm, "windows", ()):
+            screen = getattr(win, "screen", None)
+            if screen is None:
+                continue
+            for area in getattr(screen, "areas", ()):
+                if area.type == "VIEW_3D":
+                    ptr = area.as_pointer()
+                    if ptr not in seen:
+                        seen.add(ptr)
+                        yield area
+    for screen in getattr(bpy.data, "screens", ()):
+        for area in getattr(screen, "areas", ()):
+            if area.type == "VIEW_3D":
+                ptr = area.as_pointer()
+                if ptr not in seen:
+                    seen.add(ptr)
+                    yield area
 
 
 def _apply_viewport_shading_to_space(space, enable_attribute: bool) -> None:
@@ -32,47 +63,30 @@ def _apply_viewport_shading_to_space(space, enable_attribute: bool) -> None:
             shading.color_type = _ATTR_COLOR_TYPE
     else:
         prev = _PREV_SHADING_BY_SPACE.pop(space_key, None)
-        if prev and shading.color_type == _ATTR_COLOR_TYPE:
-            shading.color_type = prev
+        if shading.color_type == _ATTR_COLOR_TYPE:
+            shading.color_type = (
+                prev if (prev and prev != _ATTR_COLOR_TYPE) else _DEFAULT_SOLID_COLOR_TYPE
+            )
 
 
 def _set_viewport_color_mode(enable_attribute: bool) -> None:
     """Switch 3D View solid shading color_type to Attribute (VERTEX) or restore previous mode."""
     if bpy.app.background:
         return
-    ctx = getattr(bpy, "context", None)
-    wm = getattr(ctx, "window_manager", None) if ctx is not None else None
-    if wm is None:
-        return
-    for win in wm.windows:
-        screen = getattr(win, "screen", None)
-        if screen is None:
-            continue
-        for area in screen.areas:
-            if area.type != "VIEW_3D":
+    for area in _iter_view3d_areas():
+        for space in area.spaces:
+            if space.type != "VIEW_3D":
                 continue
-            for space in area.spaces:
-                if space.type != "VIEW_3D":
-                    continue
-                _apply_viewport_shading_to_space(space, enable_attribute)
-            area.tag_redraw()
+            _apply_viewport_shading_to_space(space, enable_attribute)
+        area.tag_redraw()
 
 
 def tag_viewports_redraw() -> None:
     """Request redraw on all open 3D View areas."""
     if bpy.app.background:
         return
-    ctx = getattr(bpy, "context", None)
-    wm = getattr(ctx, "window_manager", None) if ctx is not None else None
-    if wm is None:
-        return
-    for win in wm.windows:
-        screen = getattr(win, "screen", None)
-        if screen is None:
-            continue
-        for area in screen.areas:
-            if area.type == "VIEW_3D":
-                area.tag_redraw()
+    for area in _iter_view3d_areas():
+        area.tag_redraw()
 
 
 def write_color_attribute(
@@ -136,11 +150,32 @@ def extract_ghost_wireframe_buffers(obj) -> tuple[np.ndarray, np.ndarray]:
     return coords_3d, edges_2d
 
 
+def _object_active_region_has_seeds(obj) -> bool:
+    """Return True if ``obj`` currently has a valid active region with non-empty seeds."""
+    pg_obj = getattr(obj, "printguard", None)
+    if pg_obj is None:
+        return False
+    idx = int(getattr(pg_obj, "active_region_index", -1))
+    regions = getattr(pg_obj, "regions", None)
+    if regions is None or not (0 <= idx < len(regions)):
+        return False
+    raw = str(getattr(regions[idx], "seed_vertices_json", "") or "").strip()
+    if not raw or raw == "[]":
+        return False
+    try:
+        data = json.loads(raw)
+        return isinstance(data, list) and len(data) > 0
+    except (ValueError, TypeError):
+        return False
+
+
 def update_heatmap_overlay(
     obj,
     scene,
     selection_weights: np.ndarray | None = None,
     seed_indices: list[int] | None = None,
+    *,
+    use_baseline_metrics: bool = False,
 ) -> None:
     """Update the ``PG_ThicknessHeatmap`` Color Attribute and viewport shading mode."""
     if obj is None or obj.type != "MESH" or scene is None:
@@ -160,16 +195,55 @@ def update_heatmap_overlay(
         return
 
     entry = get_mesh_cache().get_valid(obj, scene)
+    active_has_seeds = _object_active_region_has_seeds(obj)
+    if (
+        not active_has_seeds
+        or (selection_weights is not None and len(selection_weights) != n_verts)
+    ):
+        selection_weights = None
+        seed_indices = None
+        cache_entry = entry if entry is not None else get_mesh_cache().get(obj)
+        if cache_entry is not None:
+            cache_entry.last_selection_weights = None
+            cache_entry.last_seed_indices = None
+
     eff_thickness = (
         entry.deformed_thickness_mm
-        if (entry is not None and entry.deformed_thickness_mm is not None)
+        if (
+            not use_baseline_metrics
+            and entry is not None
+            and entry.deformed_thickness_mm is not None
+        )
         else (entry.thickness_mm if entry is not None else None)
     )
     eff_support_risk = (
         entry.deformed_support_risk
-        if (entry is not None and entry.deformed_support_risk is not None)
+        if (
+            not use_baseline_metrics
+            and entry is not None
+            and entry.deformed_support_risk is not None
+        )
         else (entry.support_risk if entry is not None else None)
     )
+    if mode == "SELECTION_MASK" and not active_has_seeds:
+        zero_w = np.zeros(n_verts, dtype=np.float32)
+        rgba = compute_heatmap_colors(
+            mode=mode,
+            thickness_mm=eff_thickness,
+            support_risk=eff_support_risk,
+            selection_weights=zero_w,
+            seed_indices=None,
+            danger_mm=pg_scene.danger_mm,
+            safe_mm=pg_scene.safe_mm,
+            num_verts=n_verts,
+            baseline_thickness_mm=(entry.thickness_mm if entry is not None else None),
+        )
+        write_color_attribute(mesh, COLOR_ATTR_NAME, rgba, set_active=True)
+        obj.update_tag()
+        _set_viewport_color_mode(False)
+        tag_viewports_redraw()
+        return
+
     rgba = compute_heatmap_colors(
         mode=mode,
         thickness_mm=eff_thickness,
@@ -179,6 +253,7 @@ def update_heatmap_overlay(
         danger_mm=pg_scene.danger_mm,
         safe_mm=pg_scene.safe_mm,
         num_verts=n_verts,
+        baseline_thickness_mm=(entry.thickness_mm if entry is not None else None),
     )
 
     write_color_attribute(mesh, COLOR_ATTR_NAME, rgba, set_active=True)

@@ -27,9 +27,16 @@ from ..core.finalize import (
     finalize_object,
     run_finalize_worker,
 )
-from ..state.properties import cancel_pending_stack_request
+from ..state.properties import (
+    cancel_pending_stack_request,
+    has_deferred_edits,
+    is_pick_mode_active,
+    resume_model_edits_after_picking,
+    set_pick_mode_active,
+)
 from ..viewport.overlay import update_heatmap_overlay
 from .async_modal import PG_AsyncModalMixin
+from .selection_ops import request_stop_pick_mode
 
 
 def _store_audit_report(pg_obj, report) -> None:
@@ -46,6 +53,17 @@ def _active_mesh_object(context):
     if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
         return None
     return obj
+
+
+def _flush_deferred_edits_if_needed(obj, scene) -> None:
+    """Exit pick mode and apply any deferred region edits synchronously before audit/export."""
+    if obj is None or scene is None:
+        return
+    if is_pick_mode_active() or has_deferred_edits(obj):
+        if is_pick_mode_active():
+            request_stop_pick_mode()
+            set_pick_mode_active(False)
+        resume_model_edits_after_picking(obj, scene, allow_async=False)
 
 
 class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
@@ -66,6 +84,7 @@ class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        _flush_deferred_edits_if_needed(obj, scene)
         if len(obj.data.vertices) < 10_000:
             return None
         return capture_manifold_snapshot(obj, scene)
@@ -138,6 +157,7 @@ class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        _flush_deferred_edits_if_needed(obj, scene)
         report = audit_manifold(obj, scene)
         return self._commit_audit(obj, scene, report)
 
@@ -160,6 +180,7 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        _flush_deferred_edits_if_needed(obj, scene)
         obj_key = obj.data.as_pointer()
         cancel_pending_stack_request(obj_key)
         get_job_registry().cancel_stack_job(obj_key)
@@ -171,7 +192,9 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
             voxel_remesh=bool(pg_scene.voxel_remesh_enabled),
             voxel_size_mm=float(pg_scene.voxel_size_mm),
             adaptivity=float(pg_scene.remesh_adaptivity),
-            decimate_ratio=float(pg_scene.decimate_ratio),
+            decimate_ratio=(
+                float(pg_scene.decimate_ratio) if pg_scene.voxel_remesh_enabled else 1.0
+            ),
         )
 
     def run_async_worker(
@@ -227,6 +250,7 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        _flush_deferred_edits_if_needed(obj, scene)
         pg_scene = scene.printguard
 
         diag_out: dict[str, object] = {}
@@ -237,7 +261,9 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
             voxel_remesh=bool(pg_scene.voxel_remesh_enabled),
             voxel_size_mm=float(pg_scene.voxel_size_mm),
             adaptivity=float(pg_scene.remesh_adaptivity),
-            decimate_ratio=float(pg_scene.decimate_ratio),
+            decimate_ratio=(
+                float(pg_scene.decimate_ratio) if pg_scene.voxel_remesh_enabled else 1.0
+            ),
             diag_out=diag_out,
         )
         return self._finish_finalize_ui(
@@ -283,6 +309,7 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        _flush_deferred_edits_if_needed(obj, scene)
         obj_key = obj.data.as_pointer()
         cancel_pending_stack_request(obj_key)
         get_job_registry().cancel_stack_job(obj_key)
@@ -297,7 +324,9 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
             voxel_remesh=bool(pg_scene.voxel_remesh_enabled),
             voxel_size_mm=float(pg_scene.voxel_size_mm),
             adaptivity=float(pg_scene.remesh_adaptivity),
-            decimate_ratio=float(pg_scene.decimate_ratio),
+            decimate_ratio=(
+                float(pg_scene.decimate_ratio) if pg_scene.voxel_remesh_enabled else 1.0
+            ),
             export_filepath=abs_path,
             export_format=str(pg_scene.export_format),
         )
@@ -364,6 +393,7 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        _flush_deferred_edits_if_needed(obj, scene)
         pg_scene = scene.printguard
 
         diag_out: dict[str, object] = {}
@@ -374,7 +404,9 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
             voxel_remesh=bool(pg_scene.voxel_remesh_enabled),
             voxel_size_mm=float(pg_scene.voxel_size_mm),
             adaptivity=float(pg_scene.remesh_adaptivity),
-            decimate_ratio=float(pg_scene.decimate_ratio),
+            decimate_ratio=(
+                float(pg_scene.decimate_ratio) if pg_scene.voxel_remesh_enabled else 1.0
+            ),
             diag_out=diag_out,
         )
         _store_audit_report(target.printguard, report)
