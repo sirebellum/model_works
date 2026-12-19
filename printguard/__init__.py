@@ -37,6 +37,7 @@ def unregister() -> None:
     if bpy is None:
         return
     from .core.async_jobs import get_job_registry
+    from .core.diagnostics import get_diagnostics_manager
     from .core.mesh_cache import get_mesh_cache
     from .operators.selection_ops import reset_pick_mode_state
     from .viewport.overlay import clear_viewport_shading_cache, get_ghost_manager
@@ -46,5 +47,6 @@ def unregister() -> None:
     get_ghost_manager().set_enabled(False)
     clear_viewport_shading_cache()
     get_mesh_cache().clear()
+    get_diagnostics_manager().clear()
     for mod in reversed(_get_modules()):
         mod.unregister()

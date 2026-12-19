@@ -23,6 +23,28 @@ ProgressCallback = Callable[[float, str], None]
 WorkerCallable = Callable[[ProgressCallback, threading.Event], Any]
 
 
+def yield_to_main_thread(
+    last_yield_t: float,
+    *,
+    interval_sec: float = 0.015,
+    sleep_sec: float = 0.002,
+) -> float:
+    """Release the GIL briefly from worker threads so Blender's UI stays responsive."""
+    if threading.current_thread() is threading.main_thread():
+        return last_yield_t
+    now = time.perf_counter()
+    if (now - last_yield_t) >= interval_sec:
+        time.sleep(sleep_sec)
+        return time.perf_counter()
+    return last_yield_t
+
+
+def yield_now(sleep_sec: float = 0.002) -> None:
+    """Unconditionally release the GIL briefly when executing off the main thread."""
+    if threading.current_thread() is not threading.main_thread():
+        time.sleep(sleep_sec)
+
+
 class BackgroundJob:
     """Thread-safe background task wrapper with progress, status, and cancellation."""
 

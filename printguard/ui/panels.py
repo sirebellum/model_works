@@ -6,6 +6,7 @@ import bpy
 from bpy.types import Panel, UIList
 
 from ..core.async_jobs import get_job_registry
+from ..core.units import get_object_local_to_mm
 from ..operators.selection_ops import is_pick_mode_active
 from ..state.properties import is_pick_modifier_deferred, is_threshold_pick_mode_active
 
@@ -62,6 +63,15 @@ class PG_PT_setup_analysis(Panel):
             return
 
         pg_obj = obj.printguard
+        _, is_non_uniform = get_object_local_to_mm(obj, scene)
+        if is_non_uniform:
+            warn_box = layout.box()
+            warn_row = warn_box.row()
+            warn_row.alert = True
+            warn_row.label(
+                text="Non-uniform scale detected — apply scale for accurate mm",
+                icon="ERROR",
+            )
 
         col = layout.column(align=True)
         col.scale_y = 1.25
@@ -218,6 +228,7 @@ class PG_PT_active_region(Panel):
         row.prop(reg, "crease_stop_enabled")
         if reg.crease_stop_enabled:
             row.prop(reg, "crease_angle_deg", text="Angle")
+            sel_box.prop(reg, "crease_width_mm", text="Gradual Cutoff (mm)", slider=True)
         seed_row = sel_box.row(align=True)
         seed_row.operator("printguard.clear_seeds", icon="X")
         seed_row.operator("printguard.invert_selection", icon="ARROW_LEFTRIGHT")
@@ -230,6 +241,11 @@ class PG_PT_active_region(Panel):
 
         thick_box = layout.box()
         thick_box.label(text="Geometry-Aware Thickening", icon="MOD_THICKNESS")
+        if not pg.has_analysis and reg.thickness_mode != "ADDITIVE":
+            thick_box.label(
+                text="Run Analyze Fragility (or Apply will auto-analyze)",
+                icon="INFO",
+            )
         thick_box.prop(reg, "thickness_mode", text="")
         if reg.thickness_mode == "ADDITIVE":
             thick_box.prop(reg, "delta_thickness_mm", slider=True)
@@ -306,11 +322,13 @@ class PG_PT_active_region(Panel):
         )
         if pg_scene.show_advanced_tuning:
             col = adv_box.column(align=True)
-            col.prop(reg, "backface_bias", slider=True)
+            if reg.thickness_mode != "BACKFACE_WEIGHTED":
+                col.prop(reg, "backface_bias", slider=True)
             col.prop(reg, "flip_backface_side")
             col.separator()
             col.prop(reg, "sharp_edge_angle_deg", slider=True)
-            col.prop(reg, "edge_preserve_strength", slider=True)
+            if reg.thickness_mode != "EDGE_PRESERVING":
+                col.prop(reg, "edge_preserve_strength", slider=True)
             col.separator()
             col.prop(reg, "miter_clamp", slider=True)
 

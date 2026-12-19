@@ -22,14 +22,8 @@ from ..state.properties import (
     apply_region_stack_to_object,
     get_region_seeds,
 )
+from ._common import active_mesh_object
 from .async_modal import PG_AsyncModalMixin
-
-
-def _active_mesh_object(context):
-    obj = getattr(context, "active_object", None) or getattr(context, "object", None)
-    if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
-        return None
-    return obj
 
 
 def _ensure_object_snapshot(obj, scene) -> str:
@@ -52,7 +46,7 @@ class _PG_AsyncDebugBase(PG_AsyncModalMixin):
     async_job_label = "Building Diagnostic Snapshot"
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
@@ -118,7 +112,7 @@ class _PG_AsyncDebugBase(PG_AsyncModalMixin):
 
     def finish_async(self, context, payload, result):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         if result["analysis"] is not None:
@@ -140,7 +134,7 @@ class PG_OT_debug_snapshot(_PG_AsyncDebugBase, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def _finish_with_object(self, obj, scene):
@@ -160,7 +154,7 @@ class PG_OT_debug_snapshot(_PG_AsyncDebugBase, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
@@ -176,7 +170,7 @@ class PG_OT_debug_copy(_PG_AsyncDebugBase, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def _finish_with_object(self, obj, scene):
@@ -195,7 +189,7 @@ class PG_OT_debug_copy(_PG_AsyncDebugBase, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}

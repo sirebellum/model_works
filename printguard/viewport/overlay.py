@@ -9,7 +9,7 @@ import gpu
 import numpy as np
 from gpu_extras.batch import batch_for_shader
 
-from ..core.mesh_cache import get_mesh_cache
+from ..core.mesh_cache import _sample_basis_geom_sig, get_mesh_cache
 from ..core.thickness import compute_heatmap_colors
 
 COLOR_ATTR_NAME = "PG_ThicknessHeatmap"
@@ -87,6 +87,16 @@ def tag_viewports_redraw() -> None:
         return
     for area in _iter_view3d_areas():
         area.tag_redraw()
+
+
+def tag_ui_regions_redraw() -> None:
+    """Request redraw only for 3D View UI/Header regions (progress banners, no 3D redraw)."""
+    if bpy.app.background:
+        return
+    for area in _iter_view3d_areas():
+        for region in getattr(area, "regions", ()):
+            if region.type in {"UI", "HEADER"}:
+                region.tag_redraw()
 
 
 def write_color_attribute(
@@ -196,9 +206,8 @@ def update_heatmap_overlay(
 
     entry = get_mesh_cache().get_valid(obj, scene)
     active_has_seeds = _object_active_region_has_seeds(obj)
-    if (
-        not active_has_seeds
-        or (selection_weights is not None and len(selection_weights) != n_verts)
+    if not active_has_seeds or (
+        selection_weights is not None and len(selection_weights) != n_verts
     ):
         selection_weights = None
         seed_indices = None
@@ -268,9 +277,9 @@ class GhostOverlayManager:
     def __init__(self) -> None:
         self._enabled: bool = False
         self._handle = None
-        self._cached_buffer_key: tuple[int, int, int] | None = None
+        self._cached_buffer_key: tuple[object, ...] | None = None
         self._cached_buffers: tuple[np.ndarray, np.ndarray] | None = None
-        self._cached_gpu_key: tuple[int, int, int] | None = None
+        self._cached_gpu_key: tuple[object, ...] | None = None
         self._cached_batch = None
         self._shader = None
 
@@ -312,7 +321,12 @@ class GhostOverlayManager:
         if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
             return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 2), dtype=np.int32)
         mesh = obj.data
-        key = (mesh.as_pointer(), len(mesh.vertices), len(mesh.edges))
+        key = (
+            mesh.as_pointer(),
+            len(mesh.vertices),
+            len(mesh.edges),
+            _sample_basis_geom_sig(mesh),
+        )
         if self._cached_buffer_key == key and self._cached_buffers is not None:
             return self._cached_buffers
         buffers = extract_ghost_wireframe_buffers(obj)
@@ -326,7 +340,7 @@ class GhostOverlayManager:
         mesh = obj.data
         n_verts = len(mesh.vertices)
         n_edges = len(mesh.edges)
-        key = (mesh.as_pointer(), n_verts, n_edges)
+        key = (mesh.as_pointer(), n_verts, n_edges, _sample_basis_geom_sig(mesh))
         if self._cached_gpu_key == key and self._cached_batch is not None:
             return self._cached_batch
 
@@ -358,7 +372,12 @@ class GhostOverlayManager:
             if pg_scene is None or not pg_scene.show_ghost:
                 return
             obj = getattr(ctx, "active_object", None)
-            if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
+            if (
+                obj is None
+                or obj.name not in bpy.data.objects
+                or obj.type != "MESH"
+                or getattr(obj, "data", None) is None
+            ):
                 self.invalidate()
                 return
             if len(obj.data.vertices) == 0 or len(obj.data.edges) == 0:
@@ -372,16 +391,16 @@ class GhostOverlayManager:
             gpu.state.depth_test_set("LESS_EQUAL")
             gpu.state.line_width_set(1.2)
             gpu.matrix.push()
-            gpu.matrix.multiply_matrix(obj.matrix_world)
-
-            self._shader.bind()
-            self._shader.uniform_float("color", (0.20, 0.85, 1.0, 0.35))
-            batch.draw(self._shader)
-
-            gpu.matrix.pop()
-            gpu.state.line_width_set(1.0)
-            gpu.state.depth_test_set("NONE")
-            gpu.state.blend_set("NONE")
+            try:
+                gpu.matrix.multiply_matrix(obj.matrix_world)
+                self._shader.bind()
+                self._shader.uniform_float("color", (0.20, 0.85, 1.0, 0.35))
+                batch.draw(self._shader)
+            finally:
+                gpu.matrix.pop()
+                gpu.state.line_width_set(1.0)
+                gpu.state.depth_test_set("NONE")
+                gpu.state.blend_set("NONE")
         except ReferenceError:
             self.invalidate()
 

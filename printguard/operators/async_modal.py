@@ -12,7 +12,7 @@ from typing import Any
 import bpy
 
 from ..core.async_jobs import BackgroundJob, get_job_registry
-from ..viewport.overlay import tag_viewports_redraw
+from ..viewport.overlay import tag_ui_regions_redraw, tag_viewports_redraw
 
 
 class PG_AsyncModalMixin:
@@ -105,6 +105,7 @@ class PG_AsyncModalMixin:
         self._pg_job = job
         self._pg_progress_open = False
         self._pg_timer = None
+        self._pg_last_ui_state: tuple[int, str] | None = None
 
         wm = context.window_manager
         window = getattr(context, "window", None)
@@ -117,7 +118,7 @@ class PG_AsyncModalMixin:
             )
             wm.modal_handler_add(self)
             job.start()
-            tag_viewports_redraw()
+            tag_ui_regions_redraw()
         except Exception:
             job.cancel()
             self._cleanup_modal(context)
@@ -139,31 +140,35 @@ class PG_AsyncModalMixin:
         if event.type == "ESC" and event.value == "PRESS":
             if not job.is_cancelled:
                 job.cancel()
+                self._pg_last_ui_state = None
                 self._set_status_text(context, f"PrintGuard: Cancelling {self.async_job_label}...")
-                tag_viewports_redraw()
+                tag_ui_regions_redraw()
             return {"RUNNING_MODAL"}
 
         if event.type == "TIMER":
             prog, status = job.get_state()
             pct = int(round(prog * 100.0))
+
+            if not job.is_done():
+                ui_state = (pct, status)
+                if ui_state != getattr(self, "_pg_last_ui_state", None):
+                    self._pg_last_ui_state = ui_state
+                    wm = getattr(context, "window_manager", None)
+                    if wm is not None and getattr(self, "_pg_progress_open", False):
+                        wm.progress_update(pct)
+                    self._set_status_text(context, f"PrintGuard: {status} ({pct}%) — Esc to cancel")
+                    tag_ui_regions_redraw()
+                return {"RUNNING_MODAL"}
+
             wm = getattr(context, "window_manager", None)
             if wm is not None and getattr(self, "_pg_progress_open", False):
                 wm.progress_update(pct)
-
-            if not job.is_done():
-                self._set_status_text(
-                    context, f"PrintGuard: {status} ({pct}%) — Esc to cancel"
-                )
-                tag_viewports_redraw()
-                return {"RUNNING_MODAL"}
 
             payload = self._pg_payload
             cancelled = job.is_cancelled
             err = job.error
             result = job.result
-            self._cleanup_modal(
-                context, preserve_payload=(not cancelled and err is None)
-            )
+            self._cleanup_modal(context, preserve_payload=(not cancelled and err is None))
 
             if cancelled:
                 self.report({"INFO"}, f"{self.async_job_label} cancelled")

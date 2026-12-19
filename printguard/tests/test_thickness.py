@@ -183,9 +183,9 @@ def test_support_risk_combines_thin_and_overhang():
     world_normals = np.array(
         [
             [0.0, 0.0, -1.0],  # straight down + thin -> high risk
-            [0.0, 0.0, 1.0],   # straight up + thin -> zero risk
+            [0.0, 0.0, 1.0],  # straight up + thin -> zero risk
             [0.0, 0.0, -1.0],  # straight down + thick -> zero risk
-            [0.0, 1.0, 0.0],   # vertical wall + thin -> zero risk
+            [0.0, 1.0, 0.0],  # vertical wall + thin -> zero risk
         ],
         dtype=np.float32,
     )
@@ -383,9 +383,7 @@ def test_heatmap_graded_section_highlighting():
     risk = np.zeros_like(t)
 
     # 1. THICKNESS mode has graded Danger (red), Caution (amber->gold), and Safe (green->teal)
-    rgba_t = compute_heatmap_colors(
-        "THICKNESS", t, risk, None, None, danger_mm=0.7, safe_mm=1.1
-    )
+    rgba_t = compute_heatmap_colors("THICKNESS", t, risk, None, None, danger_mm=0.7, safe_mm=1.1)
     assert rgba_t[0, 0] > 0.85 and rgba_t[0, 1] < 0.25  # Danger red
     assert rgba_t[1, 1] > rgba_t[0, 1] + 0.08  # Internal Danger gradient
     assert rgba_t[2, 0] > 0.85 and rgba_t[2, 1] > 0.45  # Caution amber
@@ -419,3 +417,72 @@ def test_heatmap_graded_section_highlighting():
     # Safe vertices (weight 0) remain neutral slate; tapered Caution fades toward slate
     assert np.allclose(rgba_taper[4, :3], [0.24, 0.26, 0.30], atol=1e-4)
     assert rgba_taper[2, 0] > rgba_taper[3, 0] + 0.30
+
+
+def test_zero_normals_nan_thickness_and_rotated_support_risk():
+    """Zero normals, NaN thickness values, and rotated normals are handled cleanly without NaNs."""
+    from printguard.core.thickness import _local_normals_to_world_mat3, build_cone_rays
+    from printguard.core.units import compute_world_normal_mat3
+
+    # 1. Zero / NaN normals in build_cone_rays yield unit finite rays
+    bad_n = np.array([[0.0, 0.0, 0.0], [np.nan, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float32)
+    rays = build_cone_rays(bad_n, cone_angle_deg=14.0, num_rays=5)
+    assert rays.shape == (3, 5, 3)
+    assert np.all(np.isfinite(rays))
+    ray_lens = np.linalg.norm(rays, axis=2)
+    assert np.allclose(ray_lens, 1.0, atol=1e-5)
+
+    # 2. NaN thickness in build_thickness_report emits finite values
+    t_nan = np.array([0.3, np.nan, 1.5], dtype=np.float32)
+    oh = np.array([0.8, 0.8, 0.0], dtype=np.float32)
+    rep = build_thickness_report(
+        t_nan, oh, danger_mm=0.7, caution_mm=1.1, safe_mm=1.1, overhang_deg=45.0
+    )
+    assert np.isfinite(rep.p_min) and np.isfinite(rep.p50) and np.isfinite(rep.p_max)
+    assert rep.danger_count == 1 and rep.safe_count == 1
+
+    # 3. 180-deg X rotation flips +Z local normal to -Z world normal (high support risk)
+    rot_x_180 = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]], dtype=np.float32)
+    world_n = _local_normals_to_world_mat3(rot_x_180, np.array([[0.0, 0.0, 1.0]], dtype=np.float32))
+    risk, oh_f = compute_support_risk(
+        np.array([0.3], dtype=np.float32),
+        world_n,
+        danger_mm=0.7,
+        safe_mm=1.1,
+        overhang_angle_deg=45.0,
+    )
+    assert float(oh_f[0]) > 0.99 and float(risk[0]) > 0.99
+
+    # 4. compute_world_normal_mat3(None) returns identity
+    assert np.allclose(compute_world_normal_mat3(None), np.eye(3, dtype=np.float32))
+
+
+def test_nanpercentile_rows_matches_numpy_and_handles_edge_cases():
+    """Vectorized _nanpercentile_rows matches np.nanpercentile without RuntimeWarnings."""
+    import warnings
+
+    from printguard.core.thickness import _nanpercentile_rows
+
+    rng = np.random.default_rng(42)
+    arr = rng.uniform(0.05, 5.0, size=(200, 5)).astype(np.float32)
+    arr[rng.random(arr.shape) < 0.25] = np.nan
+    arr[0, :] = np.nan  # all-NaN row
+    arr[1, :] = [1.0, np.inf, -np.inf, 2.0, np.nan]  # non-finite values alongside finite
+
+    for q in (0.0, 25.0, 50.0, 75.0, 100.0):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            got = _nanpercentile_rows(arr, q)
+        assert got.shape == (200,)
+        assert np.isnan(got[0])
+        assert np.isclose(got[1], float(np.percentile([1.0, 2.0], q)), atol=1e-5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            ref = np.nanpercentile(arr[2:], q, axis=1).astype(np.float32)
+        assert np.allclose(got[2:], ref, atol=1e-5, equal_nan=True)
+
+    # Empty and single-column edge cases
+    assert _nanpercentile_rows(np.zeros((0, 5), dtype=np.float32), 50.0).shape == (0,)
+    assert np.all(np.isnan(_nanpercentile_rows(np.zeros((3, 0), dtype=np.float32), 50.0)))
+    single = _nanpercentile_rows(np.array([[1.2], [np.nan]], dtype=np.float32), 50.0)
+    assert np.isclose(single[0], 1.2, atol=1e-6) and np.isnan(single[1])

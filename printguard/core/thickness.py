@@ -10,8 +10,9 @@ from typing import Any
 
 import numpy as np
 
-from .async_jobs import JobCancelled, ProgressCallback
+from .async_jobs import JobCancelled, ProgressCallback, yield_now, yield_to_main_thread
 from .diagnostics import ScaleMeshReport, ThicknessAnalysisReport, get_diagnostics_manager
+from .units import compute_world_normal_mat3
 
 try:
     import bpy
@@ -27,6 +28,7 @@ GRAZING_MIN_COS = float(np.cos(np.deg2rad(GRAZING_ANGLE_DEG)))
 THICKNESS_QUANTILE = 50.0
 DEFAULT_AO_RAYS = 5
 DEFAULT_AO_CONE_ANGLE_DEG = 35.0
+SUPPORT_RISK_THRESHOLD = 0.45
 
 
 def build_cone_rays(
@@ -44,7 +46,15 @@ def build_cone_rays(
     if n_verts == 0:
         return np.zeros((0, k_rays, 3), dtype=np.float32)
 
-    inward = -normals.astype(np.float32)
+    safe_n = np.nan_to_num(normals.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    n_len = np.linalg.norm(safe_n, axis=1, keepdims=True)
+    valid_n = n_len[:, 0] > 1e-12
+    unit_n = np.empty_like(safe_n)
+    unit_n[valid_n] = (safe_n[valid_n] / n_len[valid_n]).astype(np.float32)
+    if not np.all(valid_n):
+        unit_n[~valid_n] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    inward = -unit_n
     up = np.zeros_like(inward)
     use_x = np.abs(inward[:, 0]) < 0.85
     up[use_x, 0] = 1.0
@@ -198,7 +208,7 @@ def raycast_bvh_blender(
     opposing_only: bool = True,
     progress_cb: Callable[[float], None] | None = None,
     cancel_event: threading.Event | None = None,
-    chunk_size: int = 4096,
+    chunk_size: int = 1024,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Raycast ``(N, 3)`` origins/dirs against a Blender ``BVHTree`` in GIL-friendly chunks."""
     n_rays = origins.shape[0]
@@ -225,6 +235,7 @@ def raycast_bvh_blender(
     min_cos = float(min_opposing_cos)
     non_opp_cos = min_cos * 0.5
     step_chunk = max(256, int(chunk_size))
+    last_yield = time.perf_counter()
 
     valid_hits = 0
     rejected_grazing = 0
@@ -292,8 +303,8 @@ def raycast_bvh_blender(
         if progress_cb is not None:
             progress_cb(float(end) / float(n_rays))
         if end < n_rays:
-            # Yield GIL cleanly so Blender's main UI loop stays responsive
-            time.sleep(0)
+            # Release the GIL periodically so Blender's main UI event loop stays responsive
+            last_yield = yield_to_main_thread(last_yield)
 
     if stats_out is not None:
         stats_out["valid_hits"] += valid_hits
@@ -302,6 +313,41 @@ def raycast_bvh_blender(
         stats_out["clamped_miss"] += clamped_miss
 
     return hit_dists, hit_normals
+
+
+def _nanpercentile_rows(arr: np.ndarray, q: float) -> np.ndarray:
+    """Compute exact linear-interpolated row percentile ignoring non-finite values.
+
+    Avoids ``np.nanpercentile``'s pure-Python per-row loop (which holds the GIL on large
+    meshes with any NaN values) while remaining zero-warning for all-NaN rows.
+    """
+    n_rows, n_cols = arr.shape
+    if n_rows == 0:
+        return np.zeros((0,), dtype=np.float32)
+    if n_cols == 0:
+        return np.full(n_rows, np.nan, dtype=np.float32)
+    if n_cols == 1:
+        col0 = arr[:, 0]
+        return np.where(np.isfinite(col0), col0, np.nan).astype(np.float32)
+
+    finite_mask = np.isfinite(arr)
+    valid_counts = np.sum(finite_mask, axis=1)
+    has_any = valid_counts > 0
+    sorted_arr = np.sort(np.where(finite_mask, arr, np.inf), axis=1)
+
+    q_frac = float(np.clip(q, 0.0, 100.0)) / 100.0
+    pos = q_frac * np.maximum(valid_counts - 1, 0)
+    lo = np.floor(pos).astype(np.intp)
+    hi = np.ceil(pos).astype(np.intp)
+    frac = (pos - lo).astype(np.float32)
+
+    row_idx = np.arange(n_rows)
+    v_lo = sorted_arr[row_idx, lo]
+    v_hi = sorted_arr[row_idx, hi]
+    safe_lo = np.where(has_any, v_lo, np.float32(0.0))
+    safe_hi = np.where(has_any, v_hi, np.float32(0.0))
+    interp = safe_lo + frac * (safe_hi - safe_lo)
+    return np.where(has_any, interp, np.nan).astype(np.float32)
 
 
 def estimate_wall_thickness(
@@ -347,14 +393,28 @@ def estimate_wall_thickness(
     safe_scale = max(float(local_to_mm), 1e-6)
     max_dist_local = float(max_dist_mm) / safe_scale
 
-    bbox_span = np.max(verts, axis=0) - np.min(verts, axis=0)
-    bbox_diag_mm = float(np.linalg.norm(bbox_span)) * safe_scale
+    finite_verts = verts[np.all(np.isfinite(verts), axis=1)]
+    if finite_verts.shape[0] > 0:
+        bbox_span = np.max(finite_verts, axis=0) - np.min(finite_verts, axis=0)
+        bbox_diag_mm = float(np.linalg.norm(bbox_span)) * safe_scale
+    else:
+        bbox_diag_mm = 1.0
+    if not np.isfinite(bbox_diag_mm):
+        bbox_diag_mm = 1.0
     eps_mm = min(0.005, max(1e-4, 1e-4 * bbox_diag_mm))
     eps_local = eps_mm / safe_scale
 
-    origins_v = (verts - eps_local * normals).astype(np.float32)
+    safe_n = np.nan_to_num(normals.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    n_len = np.linalg.norm(safe_n, axis=1, keepdims=True)
+    valid_n = n_len[:, 0] > 1e-12
+    unit_n = np.empty_like(safe_n)
+    unit_n[valid_n] = (safe_n[valid_n] / n_len[valid_n]).astype(np.float32)
+    if not np.all(valid_n):
+        unit_n[~valid_n] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    origins_v = (verts - eps_local * unit_n).astype(np.float32)
     k_rays = max(1, int(num_rays))
-    cone_dirs = build_cone_rays(normals, cone_angle_deg=cone_angle_deg, num_rays=k_rays)
+    cone_dirs = build_cone_rays(unit_n, cone_angle_deg=cone_angle_deg, num_rays=k_rays)
 
     flat_origins = np.repeat(origins_v, k_rays, axis=0)
     flat_dirs = cone_dirs.reshape((n_verts * k_rays, 3))
@@ -381,21 +441,24 @@ def estimate_wall_thickness(
 
     hit_dists_2d = hit_dists.reshape((n_verts, k_rays))
 
-    inward = -normals[:, None, :]
+    inward = -unit_n[:, None, :]
     cos_to_inward = np.sum(cone_dirs * inward, axis=2)  # (V, K)
     proj_local = (hit_dists_2d + eps_local) * np.maximum(cos_to_inward, 0.0)
     proj_mm = proj_local * np.float32(safe_scale)
 
-    valid = np.isfinite(hit_dists_2d)
+    valid = np.isfinite(hit_dists_2d) & np.isfinite(proj_mm)
     proj_mm = np.where(valid, proj_mm, np.nan)
 
     any_hit = np.any(valid, axis=1)
     thickness_mm = np.full(n_verts, float(max_dist_mm), dtype=np.float32)
     if np.any(any_hit):
         q = float(np.clip(quantile, 0.0, 100.0))
-        agg = np.nanpercentile(proj_mm[any_hit], q, axis=1)
+        agg = _nanpercentile_rows(proj_mm[any_hit], q)
         thickness_mm[any_hit] = agg.astype(np.float32)
 
+    thickness_mm = np.nan_to_num(
+        thickness_mm, nan=float(max_dist_mm), posinf=float(max_dist_mm), neginf=0.0
+    )
     out = np.clip(thickness_mm, 0.0, float(max_dist_mm)).astype(np.float32)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -442,14 +505,29 @@ def compute_outward_openness(
         return np.zeros((0,), dtype=np.float32)
 
     safe_scale = max(float(local_to_mm), 1e-6)
-    bbox_diag_mm = float(np.linalg.norm(np.max(verts, axis=0) - np.min(verts, axis=0))) * safe_scale
+    finite_verts = verts[np.all(np.isfinite(verts), axis=1)]
+    if finite_verts.shape[0] > 0:
+        span = np.max(finite_verts, axis=0) - np.min(finite_verts, axis=0)
+        bbox_diag_mm = float(np.linalg.norm(span)) * safe_scale
+    else:
+        bbox_diag_mm = 1.0
+    if not np.isfinite(bbox_diag_mm):
+        bbox_diag_mm = 1.0
     eps_mm = min(0.005, max(1e-4, 1e-4 * bbox_diag_mm))
     eps_local = eps_mm / safe_scale
 
-    origins_v = (verts + eps_local * normals).astype(np.float32)
+    safe_n = np.nan_to_num(normals.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    n_len = np.linalg.norm(safe_n, axis=1, keepdims=True)
+    valid_n = n_len[:, 0] > 1e-12
+    unit_n = np.empty_like(safe_n)
+    unit_n[valid_n] = (safe_n[valid_n] / n_len[valid_n]).astype(np.float32)
+    if not np.all(valid_n):
+        unit_n[~valid_n] = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+    origins_v = (verts + eps_local * unit_n).astype(np.float32)
     k_rays = max(1, int(num_rays))
-    # build_cone_rays builds rays around -input; pass -normals to build around +normals
-    cone_dirs = build_cone_rays(-normals, cone_angle_deg=cone_angle_deg, num_rays=k_rays)
+    # build_cone_rays builds rays around -input; pass -unit_n to build around +unit_n
+    cone_dirs = build_cone_rays(-unit_n, cone_angle_deg=cone_angle_deg, num_rays=k_rays)
     flat_origins = np.repeat(origins_v, k_rays, axis=0)
     flat_dirs = cone_dirs.reshape((n_verts * k_rays, 3))
     max_dist_local = max(float(max_dist_mm) / safe_scale, 1e-6)
@@ -465,9 +543,7 @@ def compute_outward_openness(
         )
     except TypeError:
         try:
-            hit_dists, _ = raycast_fn(
-                flat_origins, flat_dirs, max_dist_local, opposing_only=False
-            )
+            hit_dists, _ = raycast_fn(flat_origins, flat_dirs, max_dist_local, opposing_only=False)
         except TypeError:
             hit_dists, _ = raycast_fn(flat_origins, flat_dirs, max_dist_local)
 
@@ -544,16 +620,27 @@ def build_thickness_report(
     denom_r = float(max(total_rays, 1))
 
     if n_verts > 0:
-        pcts = np.percentile(thickness_mm, [0, 5, 25, 50, 75, 95, 100])
-        p_min, p05, p25, p50, p75, p95, p_max = (float(x) for x in pcts)
-        danger_count = int(np.sum(thickness_mm < float(danger_mm)))
+        finite_mask = np.isfinite(thickness_mm)
+        finite_t = thickness_mm[finite_mask]
+        if finite_t.size > 0:
+            pcts = np.percentile(finite_t, [0, 5, 25, 50, 75, 95, 100])
+            p_min, p05, p25, p50, p75, p95, p_max = (float(x) for x in pcts)
+        else:
+            p_min = p05 = p25 = p50 = p75 = p95 = p_max = 0.0
+        danger_count = int(np.sum(finite_mask & (thickness_mm < float(danger_mm))))
         caution_count = int(
-            np.sum((thickness_mm >= float(danger_mm)) & (thickness_mm < float(caution_mm)))
+            np.sum(
+                finite_mask
+                & (thickness_mm >= float(danger_mm))
+                & (thickness_mm < float(caution_mm))
+            )
         )
-        safe_count = int(np.sum(thickness_mm >= float(caution_mm)))
-        overhang_mask = overhang_factor > 0.01
+        safe_count = int(np.sum(finite_mask & (thickness_mm >= float(caution_mm))))
+        overhang_mask = np.isfinite(overhang_factor) & (overhang_factor > 0.01)
         overhang_count = int(np.sum(overhang_mask))
-        support_risk_count = int(np.sum((thickness_mm < float(caution_mm)) & overhang_mask))
+        support_risk_count = int(
+            np.sum(finite_mask & (thickness_mm < float(caution_mm)) & overhang_mask)
+        )
     else:
         p_min = p05 = p25 = p50 = p75 = p95 = p_max = 0.0
         danger_count = caution_count = safe_count = overhang_count = support_risk_count = 0
@@ -718,8 +805,8 @@ def compute_heatmap_colors(
     if mode in ("THICKNESS", "SUPPORT_RISK") and selection_weights is not None:
         w = np.clip(selection_weights, 0.0, 1.0)
         if np.any(w > 0.01):
-            # Spotlight dimming on unselected mesh so selected region & feather pop clearly
-            dim = 0.55 * (1.0 - np.clip(w / 0.15, 0.0, 1.0))
+            # Spotlight dimming reflects the inward falloff gradient smoothly across [0, 1]
+            dim = 0.55 * (1.0 - w)
             dim_mask = dim > 1e-4
             if np.any(dim_mask):
                 slate = np.array([0.18, 0.20, 0.24], dtype=np.float32)[None, :]
@@ -783,7 +870,7 @@ def _local_normals_to_world(obj, local_normals: np.ndarray) -> np.ndarray:
     """Transform local normals to world unit normals via inverse-transpose upper 3x3."""
     if obj is None or local_normals.shape[0] == 0:
         return local_normals
-    mat3 = np.array(obj.matrix_world.to_3x3().inverted().transposed(), dtype=np.float32)
+    mat3 = compute_world_normal_mat3(obj)
     return _local_normals_to_world_mat3(mat3, local_normals)
 
 
@@ -793,7 +880,7 @@ class AnalysisSnapshot:
 
     obj_key: int
     obj_name: str
-    topology_sig: tuple[int, int, int, int, float]
+    topology_sig: tuple[Any, ...]
     verts: np.ndarray
     tris: np.ndarray
     vert_count: int
@@ -851,7 +938,7 @@ def capture_analysis_snapshot(
     local_to_mm, non_uniform = get_object_local_to_mm(obj, scene)
     bbox_mm = get_object_bbox_mm(obj, scene)
     sig = _compute_topology_sig(mesh, local_to_mm)
-    mat3 = np.array(obj.matrix_world.to_3x3().inverted().transposed(), dtype=np.float32)
+    mat3 = compute_world_normal_mat3(obj)
     eff_caution = float(caution_mm) if caution_mm is not None else float(safe_mm)
 
     existing_graph = None
@@ -936,7 +1023,9 @@ def run_analysis_worker(
         )
         _check_cancel()
         _report(0.10, "Building BVH acceleration tree...")
+        yield_now()
         bvh = build_bvh_from_arrays(graph.verts, graph.tris)
+        yield_now()
         build_ms = (time.perf_counter() - t_b0) * 1000.0
         cache_hit = False
         _report(0.18, "Casting wall-thickness rays...")
@@ -1051,7 +1140,7 @@ def commit_analysis_result(obj, scene, result: AnalysisResult) -> None:
     pg_obj.has_analysis = True
     pg_obj.last_min_thickness_mm = float(np.min(thickness_mm)) if len(thickness_mm) else 0.0
     pg_obj.last_fragile_count = int(np.sum(thickness_mm < pg_scene.danger_mm))
-    pg_obj.last_support_risk_count = int(np.sum(support_risk >= 0.5))
+    pg_obj.last_support_risk_count = int(np.sum(support_risk >= SUPPORT_RISK_THRESHOLD))
 
     dm = get_diagnostics_manager()
     obj_key = obj.data.as_pointer()

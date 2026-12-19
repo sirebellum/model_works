@@ -208,16 +208,16 @@ def test_edge_preserving_protects_sharp_blade_edge():
     # Diamond-profile sword blade segment: flat faces + sharp edge at x = +-1.0
     verts = np.array(
         [
-            [0.0, 0.0, 0.15],   # 0: top spine (sharpish ridge)
-            [0.0, 5.0, 0.15],   # 1: top spine
+            [0.0, 0.0, 0.15],  # 0: top spine (sharpish ridge)
+            [0.0, 5.0, 0.15],  # 1: top spine
             [-0.5, 0.0, 0.10],  # 2: flat bevel face left
             [-0.5, 5.0, 0.10],  # 3: flat bevel face left
-            [-1.0, 0.0, 0.0],   # 4: sharp cutting edge left
-            [-1.0, 5.0, 0.0],   # 5: sharp cutting edge left
+            [-1.0, 0.0, 0.0],  # 4: sharp cutting edge left
+            [-1.0, 5.0, 0.0],  # 5: sharp cutting edge left
             [0.0, 0.0, -0.15],  # 6: bottom spine
             [0.0, 5.0, -0.15],  # 7: bottom spine
-            [-0.5, 0.0, -0.10], # 8: bottom bevel face left
-            [-0.5, 5.0, -0.10], # 9: bottom bevel face left
+            [-0.5, 0.0, -0.10],  # 8: bottom bevel face left
+            [-0.5, 5.0, -0.10],  # 9: bottom bevel face left
         ],
         dtype=np.float32,
     )
@@ -543,9 +543,7 @@ def test_caution_taper_weights_curves_and_span():
     """Caution taper curves satisfy boundary conditions, midpoint ordering, and span."""
     thick = np.array([0.40, 0.70, 0.90, 1.10, 1.50], dtype=np.float32)
 
-    w_off, end_off = compute_caution_taper_weights(
-        thick, danger_mm=0.7, safe_mm=1.1, enabled=False
-    )
+    w_off, end_off = compute_caution_taper_weights(thick, danger_mm=0.7, safe_mm=1.1, enabled=False)
     assert np.allclose(w_off, 1.0)
     assert np.isclose(end_off, 1.1)
 
@@ -660,9 +658,7 @@ def test_caution_taper_curves_and_span_visible_at_default_safe_target():
             caution_danger_mm=0.7,
             caution_safe_mm=1.1,
         )
-        deformed, _, _ = evaluate_region_stack(
-            graph, t_ramp, [reg], precomputed_weights=[full_w]
-        )
+        deformed, _, _ = evaluate_region_stack(graph, t_ramp, [reg], precomputed_weights=[full_w])
         disp = np.linalg.norm(deformed - verts, axis=1)
         mid_disps[curve] = float(np.mean(disp[mid_m]))
         assert float(np.max(disp[safe_m])) < 1e-6
@@ -690,9 +686,7 @@ def test_caution_taper_curves_and_span_visible_at_default_safe_target():
             caution_danger_mm=0.7,
             caution_safe_mm=1.1,
         )
-        def_sp, _, _ = evaluate_region_stack(
-            graph, t_ramp, [reg_sp], precomputed_weights=[full_w]
-        )
+        def_sp, _, _ = evaluate_region_stack(graph, t_ramp, [reg_sp], precomputed_weights=[full_w])
         disp_sp = np.linalg.norm(def_sp - verts, axis=1)
         span_disps[sp] = float(np.mean(disp_sp[late_m]))
         assert float(np.max(disp_sp[top & (t_ramp >= 0.7 + sp * 0.4 + 1e-4)])) < 1e-6
@@ -746,3 +740,264 @@ def test_transition_smooth_iterations_monotonically_reduce_ledge_jump():
             f"Expected strong smoothing reduction at 16 iters, "
             f"got {ledges[0]:.4f} -> {ledges[2]:.4f}"
         )
+
+
+def test_degenerate_triangles_and_non_manifold_dihedrals():
+    """Degenerate zero-area tris don't false-flip/poison dihedrals; non-manifold uses max pair."""
+    # Two real triangles at 60 deg dihedral sharing edge (0, 1), plus a zero-area degenerate tri
+    # and a 3rd real triangle at 0 deg on (0, 1) -> max dihedral across (0, 1) is 60 deg.
+    ang60 = np.deg2rad(60.0)
+    verts = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],  # tri 0 (normal +Z)
+            [0.5, float(np.cos(ang60)), float(np.sin(ang60))],  # tri 1 (60 deg from +Z)
+            [0.5, -1.0, 0.0],  # tri 2 (normal +Z, 0 deg from tri 0 -> 60 deg from tri 1)
+            [0.5, 0.0, 0.0],  # collinear with (0, 1) -> zero area degenerate tri
+        ],
+        dtype=np.float32,
+    )
+    tris = np.array(
+        [
+            [0, 1, 5],  # degenerate zero-area triangle listed FIRST
+            [0, 1, 2],  # normal +Z
+            [0, 1, 3],  # tilted 60 deg (note: shared edge (0, 1))
+            [1, 0, 4],  # normal +Z
+        ],
+        dtype=np.int32,
+    )
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    # Degenerate triangle must have zero face normal and not trigger false flips on slight move
+    assert np.allclose(graph.face_normals[0], [0.0, 0.0, 0.0])
+    slightly_moved = verts.copy()
+    slightly_moved[5, 2] += 0.01
+    assert count_flipped_faces(graph, slightly_moved) == 0
+
+    # Non-manifold edge (0, 1) dihedral must reflect true max angle (~60 deg)
+    e01 = graph.edge_dihedral_deg[(graph.edge_src == 0) & (graph.indices == 1)]
+    assert e01.size == 1
+    assert 58.0 <= float(e01[0]) <= 62.0
+
+
+def test_empty_isolated_precomputed_and_zero_delta_edge_cases():
+    """Empty meshes, isolated verts, zero delta, and precomputed weights without seeds are safe."""
+    # 1. Empty mesh
+    empty_g = build_mesh_graph(
+        np.zeros((0, 3), dtype=np.float32), np.zeros((0, 3), dtype=np.int32), local_to_mm=1.0
+    )
+    reg0 = RegionParams(name="Empty", seed_vertices=[0], enabled=True)
+    d_empty, w_empty, _ = evaluate_region_stack(empty_g, np.zeros((0,), dtype=np.float32), [reg0])
+    assert d_empty.shape == (0, 3)
+    assert len(w_empty) == 1 and w_empty[0].shape == (0,)
+
+    # 2. Mesh with isolated vertex (index 3) and zero-area / no-edge fallback
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [5.0, 5.0, 5.0]],
+        dtype=np.float32,
+    )
+    tris = np.array([[0, 1, 2]], dtype=np.int32)
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    # Isolated vertex normal should be finite unit vector
+    assert np.all(np.isfinite(graph.normals))
+    assert np.isclose(np.linalg.norm(graph.normals[3]), 1.0)
+
+    # Taubin smooth when ONLY isolated vertex has weight populates metrics_out cleanly
+    iso_w = np.array([0.0, 0.0, 0.0, 0.5], dtype=np.float32)
+    sm_metrics: dict[str, object] = {}
+    smoothed = taubin_smooth_transition(verts, graph, iso_w, iterations=3, metrics_out=sm_metrics)
+    assert np.allclose(smoothed, verts)
+    assert sm_metrics["smooth_band_verts"] == 0
+    assert sm_metrics["smooth_vol_retain_pct"] == 100.0
+
+    # 3. Precomputed weights with empty seed_vertices still applies in evaluate_region_stack
+    pre_w = np.array([1.0, 1.0, 1.0, 0.0], dtype=np.float32)
+    reg_pre = RegionParams(
+        name="PreOnly",
+        enabled=True,
+        seed_vertices=[],
+        thickness_mode="ADDITIVE",
+        delta_thickness_mm=0.4,
+        smooth_iterations=0,
+    )
+    thick = np.full(4, 0.3, dtype=np.float32)
+    def_pre, _, _ = evaluate_region_stack(graph, thick, [reg_pre], precomputed_weights=[pre_w])
+    assert float(np.linalg.norm(def_pre[0] - verts[0])) > 0.1
+
+    # 4. Zero delta_thickness_mm produces zero displacement
+    reg_zero = RegionParams(
+        name="ZeroDelta",
+        enabled=True,
+        seed_vertices=[0],
+        thickness_mode="ADDITIVE",
+        delta_thickness_mm=0.0,
+        smooth_iterations=0,
+    )
+    def_zero, _, _ = evaluate_region_stack(graph, thick, [reg_zero], precomputed_weights=[pre_w])
+    assert np.allclose(def_zero, verts)
+
+
+def test_spread_vs_falloff_and_beveled_crease_in_deform():
+    """Spread widens outer reach; Falloff shapes inward gradient; Crease Barrier blocks bends."""
+    # 1. Flat strip: varying spread_mm changes outer radius; varying falloff_mm preserves reach
+    nx, ny = 21, 5
+    xs = np.linspace(-10.0, 10.0, nx)
+    ys = np.linspace(-2.0, 2.0, ny)
+    verts = np.array([[float(x), float(y), 0.0] for x in xs for y in ys], dtype=np.float32)
+    tris = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            v00 = i * ny + j
+            v10 = (i + 1) * ny + j
+            v01 = i * ny + (j + 1)
+            v11 = (i + 1) * ny + (j + 1)
+            tris.append([v00, v10, v11])
+            tris.append([v00, v11, v01])
+    graph = build_mesh_graph(verts, np.array(tris, dtype=np.int32), local_to_mm=1.0)
+    thick = np.full(len(verts), 0.3, dtype=np.float32)
+    center_v = (nx // 2) * ny + (ny // 2)
+
+    def _run(spread_mm: float, falloff_mm: float) -> np.ndarray:
+        reg = RegionParams(
+            name="Flat",
+            enabled=True,
+            seed_vertices=[center_v],
+            spread_mm=spread_mm,
+            falloff_mm=falloff_mm,
+            thickness_mode="ADDITIVE",
+            delta_thickness_mm=0.5,
+            smooth_iterations=0,
+        )
+        deformed, _, _ = evaluate_region_stack(graph, thick, [reg])
+        return np.linalg.norm(deformed - verts, axis=1)
+
+    d_small = _run(spread_mm=3.0, falloff_mm=1.0)
+    d_wide = _run(spread_mm=6.0, falloff_mm=1.0)
+    assert int(np.sum(d_wide > 1e-4)) > int(np.sum(d_small > 1e-4))
+
+    d_flat = _run(spread_mm=4.0, falloff_mm=0.0)
+    d_feathered = _run(spread_mm=4.0, falloff_mm=4.0)
+    d_steep = _run(spread_mm=4.0, falloff_mm=8.0)
+    outside = np.abs(verts[:, 0]) > 4.05
+    mid_ring = (np.abs(verts[:, 0]) >= 1.9) & (np.abs(verts[:, 0]) <= 2.1)
+    assert float(np.max(d_flat[outside])) < 1e-4
+    assert float(np.max(d_feathered[outside])) < 1e-4
+    assert float(np.max(d_steep[outside])) < 1e-4
+    assert (
+        float(np.mean(d_flat[mid_ring]))
+        > float(np.mean(d_feathered[mid_ring]))
+        > float(np.mean(d_steep[mid_ring]))
+    )
+
+    # 2. Beveled 90-deg crease: Crease Barrier keeps leg B strictly untouched
+    profile = [(-4.0 + i * 0.5, 0.0) for i in range(9)]
+    cx, cz = 0.0, 0.0
+    for k in range(1, 6):
+        ang = np.deg2rad(k * 18.0)
+        cx += 0.05 * np.cos(ang)
+        cz += 0.05 * np.sin(ang)
+        profile.append((float(cx), float(cz)))
+    for i in range(1, 9):
+        profile.append((float(cx), float(cz + i * 0.5)))
+
+    b_verts = np.array(
+        [[px, float(y), pz] for (px, pz) in profile for y in range(ny)], dtype=np.float32
+    )
+    b_tris = []
+    for i in range(len(profile) - 1):
+        for j in range(ny - 1):
+            v00 = i * ny + j
+            v10 = (i + 1) * ny + j
+            v01 = i * ny + (j + 1)
+            v11 = (i + 1) * ny + (j + 1)
+            b_tris.append([v00, v10, v11])
+            b_tris.append([v00, v11, v01])
+    b_graph = build_mesh_graph(b_verts, np.array(b_tris, dtype=np.int32), local_to_mm=1.0)
+    b_thick = np.full(len(b_verts), 0.3, dtype=np.float32)
+
+    reg_cr = RegionParams(
+        name="BevelCrease",
+        enabled=True,
+        seed_vertices=[2 * ny + 2],
+        spread_mm=10.0,
+        falloff_mm=2.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=55.0,
+        thickness_mode="ADDITIVE",
+        delta_thickness_mm=0.5,
+        smooth_iterations=2,
+    )
+    def_cr, _, _ = evaluate_region_stack(b_graph, b_thick, [reg_cr])
+    disp_cr = np.linalg.norm(def_cr - b_verts, axis=1)
+    assert float(np.max(disp_cr[b_verts[:, 2] > 0.5])) == 0.0
+
+
+def test_backface_weighted_smooth_cloth_rim_no_jagged_artifacts():
+    """Fine cloth rim with noisy AO stays smooth, preserves front detail, and keeps high B/F."""
+    # Cross-section: flat front (y=-0.15, z in [0, 3]) -> semicircular rim (r=0.15, centered at z=3)
+    # -> flat back (y=+0.15, z in [3, 0]), extruded along X with ~0.08 mm steps
+    nx = 25
+    xs = np.linspace(-1.0, 1.0, nx)
+    profile: list[tuple[float, float]] = []
+    # Front side (-Y) going up to rim
+    for z in np.linspace(0.0, 3.0, 25):
+        profile.append((-0.15, float(z)))
+    # Smooth semicircular rim (9 intermediate angles from -pi/2 to +pi/2 relative to +Z)
+    for ang in np.linspace(-np.pi * 0.5, np.pi * 0.5, 11)[1:-1]:
+        profile.append((float(0.15 * np.sin(ang)), float(3.0 + 0.15 * np.cos(ang))))
+    # Back side (+Y) going down
+    for z in np.linspace(3.0, 0.0, 25):
+        profile.append((0.15, float(z)))
+
+    n_p = len(profile)
+    verts = np.array(
+        [[float(x), float(py), float(pz)] for (py, pz) in profile for x in xs], dtype=np.float32
+    )
+    tris = []
+    for i in range(n_p - 1):
+        for j in range(nx - 1):
+            a = i * nx + j
+            b = i * nx + (j + 1)
+            c = (i + 1) * nx + j
+            d = (i + 1) * nx + (j + 1)
+            tris.extend([[a, d, c], [a, b, d]])
+    tris_arr = np.array(tris, dtype=np.int32)
+    graph = build_mesh_graph(verts, tris_arr, local_to_mm=1.0)
+    thick = np.full(len(verts), 0.3, dtype=np.float32)
+
+    # Simulate noisy 5-ray AO openness: open front (~1.0), occluded back (~0.1), quantized rim noise
+    ao = np.where(graph.normals[:, 1] < -0.5, 0.95, 0.10).astype(np.float32)
+    rim_mask = (np.abs(graph.normals[:, 1]) <= 0.7) & (verts[:, 2] >= 2.8)
+    rim_indices = np.flatnonzero(rim_mask)
+    ao[rim_indices] = np.where((rim_indices % 2) == 0, 0.0, 1.0).astype(np.float32)
+
+    seed = int(
+        np.argmin(np.abs(verts[:, 0]) + np.abs(verts[:, 1] + 0.15) + np.abs(verts[:, 2] - 1.5))
+    )
+    reg = RegionParams(
+        name="ClothRim",
+        enabled=True,
+        seed_vertices=[seed],
+        spread_mm=10.0,
+        falloff_mm=1.5,
+        thickness_mode="BACKFACE_WEIGHTED",
+        target_thickness_mm=1.2,
+        backface_bias=0.85,
+        smooth_iterations=2,
+    )
+    deformed, _, _ = evaluate_region_stack(graph, thick, [reg], ao_openness=ao)
+    assert count_flipped_faces(graph, deformed) == 0
+
+    disp_mag = np.linalg.norm(deformed - verts, axis=1)
+    front_flat = (graph.normals[:, 1] < -0.9) & (verts[:, 2] < 2.2)
+    back_flat = (graph.normals[:, 1] > 0.9) & (verts[:, 2] < 2.2)
+    front_disp = float(np.mean(disp_mag[front_flat]))
+    back_disp = float(np.mean(disp_mag[back_flat]))
+    assert front_disp < 0.20
+    assert back_disp > 2.5 * front_disp
+
+    # No jagged dihedral spikes (> 45 deg) introduced along the cloth rim
+    g_def = build_mesh_graph(deformed, tris_arr, local_to_mm=1.0)
+    rim_e = rim_mask[graph.edge_src] | rim_mask[graph.indices]
+    dih_diff = np.abs(g_def.edge_dihedral_deg[rim_e] - graph.edge_dihedral_deg[rim_e])
+    assert float(np.max(dih_diff)) < 45.0

@@ -90,6 +90,20 @@ def get_object_local_to_mm(obj, scene) -> tuple[float, bool]:
     return compute_local_to_mm(scale_xyz, get_scene_scale_length(scene))
 
 
+def compute_world_normal_mat3(obj) -> np.ndarray:
+    """Return the inverse-transpose 3x3 world normal matrix, safe for singular transforms."""
+    if obj is None:
+        return np.eye(3, dtype=np.float32)
+    mat3 = obj.matrix_world.to_3x3()
+    if hasattr(mat3, "inverted_safe"):
+        inv_t = mat3.inverted_safe().transposed()
+    elif mat3.is_invertible:
+        inv_t = mat3.inverted().transposed()
+    else:
+        return np.eye(3, dtype=np.float32)
+    return np.array(inv_t, dtype=np.float32)
+
+
 def get_object_height_mm(obj, scene) -> float:
     """Compute world-space Z height of an object in millimeters."""
     if obj is None or obj.type != "MESH" or len(obj.data.vertices) == 0:

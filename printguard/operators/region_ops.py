@@ -15,17 +15,11 @@ from ..state.properties import (
     clear_deferred_edits_flag,
     clear_selection_highlight_on_object,
     remove_all_thickening_from_object,
-    set_active_region_index_silent,
+    suppress_stack_updates,
     update_selection_preview_on_object,
 )
 from ..viewport.overlay import COLOR_ATTR_NAME, update_heatmap_overlay
-
-
-def _active_mesh_object(context):
-    obj = getattr(context, "active_object", None) or getattr(context, "object", None)
-    if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
-        return None
-    return obj
+from ._common import active_mesh_object, ensure_object_mode
 
 
 class PG_OT_region_add(Operator):
@@ -37,23 +31,25 @@ class PG_OT_region_add(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        return _active_mesh_object(context) is not None
+        return active_mesh_object(context) is not None
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         obj_key = obj.data.as_pointer()
         clear_deferred_edits_flag(obj_key)
         cancel_pending_stack_request(obj_key)
         get_job_registry().cancel_stack_job(obj_key)
         pg = obj.printguard
-        reg = pg.regions.add()
-        reg.name = f"Region {len(pg.regions)}"
-        reg.target_thickness_mm = scene.printguard.safe_mm
-        reg.thicken_threshold_mm = scene.printguard.danger_mm
-        set_active_region_index_silent(pg, len(pg.regions) - 1)
+        with suppress_stack_updates():
+            reg = pg.regions.add()
+            reg.name = f"Region {len(pg.regions)}"
+            reg.target_thickness_mm = scene.printguard.safe_mm
+            reg.thicken_threshold_mm = scene.printguard.danger_mm
+            pg.active_region_index = len(pg.regions) - 1
         clear_selection_highlight_on_object(obj, scene, refresh_heatmap=True)
         update_selection_preview_on_object(obj, scene, refresh_heatmap=True, allow_async=True)
         return {"FINISHED"}
@@ -68,14 +64,14 @@ class PG_OT_region_remove(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
         return 0 <= pg.active_region_index < len(pg.regions)
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
@@ -83,7 +79,8 @@ class PG_OT_region_remove(Operator):
         idx = int(pg.active_region_index)
         was_enabled = bool(pg.regions[idx].enabled)
         pg.regions.remove(idx)
-        set_active_region_index_silent(pg, max(0, min(idx, len(pg.regions) - 1)))
+        with suppress_stack_updates():
+            pg.active_region_index = max(0, min(idx, len(pg.regions) - 1))
         clear_selection_highlight_on_object(obj, scene, refresh_heatmap=True)
         if was_enabled:
             apply_region_stack_to_object(obj, scene, refresh_heatmap=True, allow_async=True)
@@ -101,32 +98,35 @@ class PG_OT_region_duplicate(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
         return 0 <= pg.active_region_index < len(pg.regions)
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         obj_key = obj.data.as_pointer()
         clear_deferred_edits_flag(obj_key)
         cancel_pending_stack_request(obj_key)
         get_job_registry().cancel_stack_job(obj_key)
         pg = obj.printguard
-        src = pg.regions[pg.active_region_index]
-        dst = pg.regions.add()
-        for prop in src.bl_rna.properties:
-            pid = prop.identifier
-            if pid == "rna_type" or prop.is_readonly:
-                continue
-            setattr(dst, pid, getattr(src, pid))
-        dst.name = f"{src.name} Copy"
-        dst.enabled = False
-        set_active_region_index_silent(pg, len(pg.regions) - 1)
+        src_idx = int(pg.active_region_index)
+        with suppress_stack_updates():
+            dst = pg.regions.add()
+            src = pg.regions[src_idx]
+            for prop in src.bl_rna.properties:
+                pid = prop.identifier
+                if pid == "rna_type" or prop.is_readonly:
+                    continue
+                setattr(dst, pid, getattr(src, pid))
+            dst.name = f"{src.name} Copy"
+            dst.enabled = False
+            pg.active_region_index = len(pg.regions) - 1
         update_selection_preview_on_object(
             obj, scene, refresh_heatmap=True, allow_async=True, mark_pending=True
         )
@@ -147,16 +147,17 @@ class PG_OT_region_move(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         return len(obj.printguard.regions) > 1
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         obj_key = obj.data.as_pointer()
         clear_deferred_edits_flag(obj_key)
         cancel_pending_stack_request(obj_key)
@@ -166,7 +167,8 @@ class PG_OT_region_move(Operator):
         new_idx = idx - 1 if self.direction == "UP" else idx + 1
         if 0 <= new_idx < len(pg.regions):
             pg.regions.move(idx, new_idx)
-            set_active_region_index_silent(pg, new_idx)
+            with suppress_stack_updates():
+                pg.active_region_index = new_idx
             clear_selection_highlight_on_object(obj, scene, refresh_heatmap=False)
             update_selection_preview_on_object(obj, scene, refresh_heatmap=True, allow_async=True)
         return {"FINISHED"}
@@ -182,17 +184,18 @@ class PG_OT_apply_thickening(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
         return 0 <= pg.active_region_index < len(pg.regions)
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         apply_active_thickening_to_object(obj, scene, allow_async=True)
         return {"FINISHED"}
 
@@ -207,7 +210,7 @@ class PG_OT_remove_thickening(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         sk = obj.data.shape_keys
@@ -215,10 +218,11 @@ class PG_OT_remove_thickening(Operator):
         return len(obj.printguard.regions) > 0 or has_pg_sk
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         remove_all_thickening_from_object(obj, scene)
         return {"FINISHED"}
 
@@ -232,13 +236,14 @@ class PG_OT_reset_mesh(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        return _active_mesh_object(context) is not None
+        return active_mesh_object(context) is not None
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         obj_key = obj.data.as_pointer()
         clear_deferred_edits_flag(obj_key)
         cancel_pending_stack_request(obj_key)

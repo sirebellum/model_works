@@ -92,7 +92,8 @@ def test_parallel_sheets_zero_bleed():
     sheet1_weights = weights[: len(v1)]
     sheet2_weights = weights[len(v1) :]
 
-    assert np.sum(sheet1_weights > 0.5) > 20
+    assert np.sum(sheet1_weights > 0.5) >= 15
+    assert np.sum(sheet1_weights > 0.0) > 20
     assert np.all(sheet2_weights == 0.0)
     assert np.all(np.isinf(dists[len(v1) :]))
 
@@ -149,22 +150,32 @@ def test_smooth_curve_not_blocked_by_crease_barrier():
 
 
 def test_smoothstep_falloff_bounds_and_shape():
-    """Smoothstep falloff stays in [0, 1], equals 1 inside spread, 0.5 at midpoint, 0 outside."""
-    dists = np.array([0.0, 2.0, 4.0, 5.0, 6.0, 10.0, np.inf], dtype=np.float32)
+    """Inward falloff stays bounded by spread_mm and shapes the center-to-edge gradient."""
+    dists = np.array([0.0, 2.0, 3.0, 4.0, 5.0, 10.0, np.inf], dtype=np.float32)
     w = compute_falloff_weights(dists, spread_mm=4.0, falloff_mm=2.0)
 
     assert np.all((w >= 0.0) & (w <= 1.0))
     assert np.isclose(w[0], 1.0)
     assert np.isclose(w[1], 1.0)
-    assert np.isclose(w[2], 1.0)
-    assert np.isclose(w[3], 0.5, atol=1e-5)
+    assert np.isclose(w[2], 0.5, atol=1e-5)
+    assert np.isclose(w[3], 0.0)
     assert np.isclose(w[4], 0.0)
     assert np.isclose(w[5], 0.0)
     assert np.isclose(w[6], 0.0)
 
-    # Zero falloff acts as a crisp step
+    # Zero falloff acts as a crisp step at spread_mm
     w_step = compute_falloff_weights(dists, spread_mm=4.0, falloff_mm=0.0)
-    assert np.allclose(w_step, [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    assert np.allclose(w_step, [1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+
+    # Increasing falloff_mm (0 -> 2 -> 4 -> 8) never expands past spread_mm=4 and steepens gradient
+    w_2 = compute_falloff_weights(dists, spread_mm=4.0, falloff_mm=2.0)
+    w_4 = compute_falloff_weights(dists, spread_mm=4.0, falloff_mm=4.0)
+    w_8 = compute_falloff_weights(dists, spread_mm=4.0, falloff_mm=8.0)
+    for w_k in (w_step, w_2, w_4, w_8):
+        assert np.all(w_k[dists > 4.0] == 0.0)
+    assert w_step[1] >= w_2[1] > w_4[1] > w_8[1] > 0.0
+    assert np.isclose(w_4[1], 0.5, atol=1e-5)
+    assert np.isclose(w_8[1], 0.25, atol=1e-5)
 
 
 def test_flood_thin_region_stops_at_thick_boundary():
@@ -328,3 +339,192 @@ def test_evaluate_selection_history_retroactively_applies_crease_and_spread():
         graph, thickness, rem_hist, spread_mm=4.0, falloff_mm=2.0
     )
     assert len(rem_large) < len(rem_small)
+
+
+def test_geodesic_falloff_zero_spread_zero_isolated_and_nan_thickness():
+    """Test falloff_mm==0, spread_mm==0, isolated verts, and NaN thickness in flood."""
+    from printguard.core.geodesic import compute_falloff_weights
+
+    # 1. falloff_mm == 0 and spread_mm == 0
+    dists = np.array([0.0, 0.5, 1.0, 1.5, np.inf], dtype=np.float32)
+    w0 = compute_falloff_weights(dists, spread_mm=0.0, falloff_mm=0.0)
+    assert np.allclose(w0, [1.0, 0.0, 0.0, 0.0, 0.0])
+
+    # 2. Isolated vertex and single-vertex seed
+    verts = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [9.0, 9.0, 9.0]],
+        dtype=np.float32,
+    )
+    tris = np.array([[0, 1, 2]], dtype=np.int32)
+    graph = build_mesh_graph(verts, tris, local_to_mm=1.0)
+    gd = compute_geodesic_distances(graph, [0], max_radius_mm=5.0)
+    assert gd[0] == 0.0 and np.isinf(gd[3])
+
+    # 3. NaN thickness stops Smart-Click flood instead of flooding as thin
+    thick = np.array([0.3, np.nan, 0.3, 0.3], dtype=np.float32)
+    stats: dict[str, int] = {}
+    flooded = flood_thin_region(graph, 0, thick, threshold_mm=0.7, stats_out=stats)
+    assert 1 not in flooded
+    assert 0 in flooded and 2 in flooded
+    assert stats["stop_thickness_exceeded"] >= 1
+
+    # NaN at start_vertex returns only [start_vertex]
+    assert flood_thin_region(graph, 1, thick, threshold_mm=0.7) == [1]
+
+
+def test_beveled_crease_barrier_blocks_sculpted_bend_and_passes_smooth_curve():
+    """Sculpted 90-deg bevels (each edge 18 deg < 55 deg) are still blocked by Crease Barrier."""
+    # Build Leg A (x in [-4, 0], z=0) -> 5 tiny bevel steps (18 deg each over 0.25 mm total) ->
+    # Leg B (x=0.25..., z up to 4.0)
+    ny = 5
+    profile: list[tuple[float, float]] = [(-4.0 + i * 0.5, 0.0) for i in range(9)]  # ends at (0, 0)
+    # 5 bevel segments summing to 90 deg, total arc ~0.25 mm (0.05 mm per step)
+    cx, cz = 0.0, 0.0
+    step_len = 0.05
+    for k in range(1, 6):
+        ang = np.deg2rad(k * 18.0)
+        cx += step_len * np.cos(ang)
+        cz += step_len * np.sin(ang)
+        profile.append((float(cx), float(cz)))
+    for i in range(1, 9):
+        profile.append((float(cx), float(cz + i * 0.5)))
+
+    n_prof = len(profile)
+    verts = np.array(
+        [[px, float(y), pz] for (px, pz) in profile for y in range(ny)], dtype=np.float32
+    )
+    tris = []
+    for i in range(n_prof - 1):
+        for j in range(ny - 1):
+            v00 = i * ny + j
+            v10 = (i + 1) * ny + j
+            v01 = i * ny + (j + 1)
+            v11 = (i + 1) * ny + (j + 1)
+            tris.append([v00, v10, v11])
+            tris.append([v00, v11, v01])
+    graph = build_mesh_graph(verts, np.array(tris, dtype=np.int32), local_to_mm=1.0)
+
+    # Confirm no single edge reaches 55 deg (pure beveled/sculpted crease)
+    assert float(np.max(graph.edge_dihedral_deg)) < 25.0
+
+    leg_b_mask = verts[:, 2] > 0.5
+    seed = 2 * ny + 2  # middle of Leg A
+
+    # Geodesic spread: Crease Barrier OFF reaches Leg B; ON blocks Leg B
+    d_free = compute_geodesic_distances(
+        graph, [seed], max_radius_mm=10.0, crease_stop_enabled=False
+    )
+    assert np.all(np.isfinite(d_free[leg_b_mask]))
+
+    geo_stats: dict[str, object] = {}
+    d_blocked = compute_geodesic_distances(
+        graph,
+        [seed],
+        max_radius_mm=10.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=55.0,
+        stats_out=geo_stats,
+    )
+    assert int(geo_stats["blocked_edges"]) > 0
+    assert np.all(np.isinf(d_blocked[leg_b_mask]))
+    assert np.all(np.isfinite(d_blocked[verts[:, 0] < -0.5]))
+
+    # Smart-Click flood_thin_region also blocks across the beveled 90-deg crease
+    thick = np.full(len(verts), 0.35, dtype=np.float32)
+    sc_stats: dict[str, int] = {}
+    flooded = flood_thin_region(
+        graph,
+        seed,
+        thick,
+        threshold_mm=0.7,
+        max_radius_mm=10.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=55.0,
+        stats_out=sc_stats,
+    )
+    assert sc_stats["stop_crease_blocked"] > 0
+    assert not any(leg_b_mask[v] for v in flooded)
+
+    # At crease_width_mm=0.0 (sharp edges only), the 0.25 mm bevel is allowed through
+    d_sharp = compute_geodesic_distances(
+        graph,
+        [seed],
+        max_radius_mm=10.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=55.0,
+        crease_width_mm=0.0,
+    )
+    assert np.all(np.isfinite(d_sharp[leg_b_mask]))
+
+
+def test_crease_width_slider_rounded_cylinder_meeting_perpendicular_sheet():
+    """Rounded cylinder keeps 100% coverage while perpendicular sheet cuts off cleanly."""
+    n_theta, n_z, n_r = 20, 7, 5
+    r_cyl = 1.5
+    verts: list[list[float]] = []
+    for iz in range(n_z):
+        z = 6.0 * (1.0 - iz / (n_z - 1))
+        for it in range(n_theta):
+            th = 2.0 * np.pi * it / n_theta
+            verts.append([r_cyl * float(np.cos(th)), r_cyl * float(np.sin(th)), z])
+    for ir in range(1, n_r):
+        rr = r_cyl + float(ir)
+        for it in range(n_theta):
+            th = 2.0 * np.pi * it / n_theta
+            verts.append([rr * float(np.cos(th)), rr * float(np.sin(th)), 0.0])
+
+    verts_arr = np.array(verts, dtype=np.float32)
+    tris = []
+    for ir in range(n_z + n_r - 2):
+        for it in range(n_theta):
+            it2 = (it + 1) % n_theta
+            a = ir * n_theta + it
+            b = ir * n_theta + it2
+            c = (ir + 1) * n_theta + it
+            d = (ir + 1) * n_theta + it2
+            tris.extend([[a, c, d], [a, d, b]])
+    graph = build_mesh_graph(verts_arr, np.array(tris, dtype=np.int32), local_to_mm=1.0)
+
+    cyl_mask = verts_arr[:, 2] > 0.1
+    sheet_mask = np.hypot(verts_arr[:, 0], verts_arr[:, 1]) > r_cyl + 0.1
+    seed = 2 * n_theta
+    thick = np.full(len(verts_arr), 0.35, dtype=np.float32)
+
+    # At 0.0 and 0.35 mm, entire rounded cylinder is reached and perpendicular sheet stays 0%
+    for width_mm in (0.0, 0.35):
+        dists = compute_geodesic_distances(
+            graph,
+            [seed],
+            max_radius_mm=20.0,
+            crease_stop_enabled=True,
+            crease_angle_deg=55.0,
+            crease_width_mm=width_mm,
+        )
+        assert np.all(np.isfinite(dists[cyl_mask]))
+        assert np.all(np.isinf(dists[sheet_mask]))
+
+        flooded = flood_thin_region(
+            graph,
+            seed,
+            thick,
+            threshold_mm=0.7,
+            max_radius_mm=20.0,
+            crease_stop_enabled=True,
+            crease_angle_deg=55.0,
+            crease_width_mm=width_mm,
+        )
+        flood_set = set(flooded)
+        assert all(int(v) in flood_set for v in np.flatnonzero(cyl_mask))
+        assert not any(int(v) in flood_set for v in np.flatnonzero(sheet_mask))
+
+    # At high gradual cutoff (2.5 mm), even the R=1.5 mm rounded cylinder is partially cut off
+    dists_tight = compute_geodesic_distances(
+        graph,
+        [seed],
+        max_radius_mm=20.0,
+        crease_stop_enabled=True,
+        crease_angle_deg=55.0,
+        crease_width_mm=2.5,
+    )
+    assert int(np.sum(np.isfinite(dists_tight[cyl_mask]))) < int(np.sum(cyl_mask))
+    assert np.all(np.isinf(dists_tight[sheet_mask]))

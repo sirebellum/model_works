@@ -412,9 +412,7 @@ def run_stl_artifact_pipeline(
     sidecar = load_stl_sidecar(stl_path)
     eff_preset = _normalize_preset(str(sidecar.get("preset", preset)))
     eff_height = (
-        float(sidecar["target_height_mm"])
-        if "target_height_mm" in sidecar
-        else target_height_mm
+        float(sidecar["target_height_mm"]) if "target_height_mm" in sidecar else target_height_mm
     )
 
     _clear_scene()
@@ -588,7 +586,7 @@ def run_stl_artifact_pipeline(
     dists = compute_geodesic_distances(
         entry.graph,
         get_region_seeds(reg0),
-        max_radius_mm=reg0.spread_mm + reg0.falloff_mm,
+        max_radius_mm=float(reg0.spread_mm),
         crease_stop_enabled=reg0.crease_stop_enabled,
         crease_angle_deg=reg0.crease_angle_deg,
     )
@@ -684,6 +682,7 @@ def run_stl_artifact_pipeline(
         reg.name = mode_id
         default_target = max(pg_scene.safe_mm, 1.1)
         with _op_override(obj):
+            reg.enabled = True
             reg.thickness_mode = mode_id
             reg.target_thickness_mm = float(sidecar.get("target_thickness_mm", default_target))
             reg.spread_mm = float(defaults.get("spread_mm", 4.0))
@@ -724,7 +723,7 @@ def run_stl_artifact_pipeline(
         m_dists = compute_geodesic_distances(
             entry.graph,
             get_region_seeds(reg),
-            max_radius_mm=reg.spread_mm + reg.falloff_mm,
+            max_radius_mm=float(reg.spread_mm),
             crease_stop_enabled=reg.crease_stop_enabled,
             crease_angle_deg=reg.crease_angle_deg,
         )
@@ -827,6 +826,7 @@ def run_stl_artifact_pipeline(
         )
         reg = obj.printguard.regions[idx_m]
         reg.name = f"Combined_{m_id}"
+        reg.enabled = True
         reg.thickness_mode = m_id
         default_target = max(pg_scene.safe_mm, 1.1)
         reg.target_thickness_mm = float(sidecar.get("target_thickness_mm", default_target))

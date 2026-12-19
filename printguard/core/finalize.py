@@ -15,11 +15,11 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
-from xml.etree import ElementTree as ET
+from xml.sax.saxutils import quoteattr
 
 import numpy as np
 
-from .async_jobs import JobCancelled
+from .async_jobs import JobCancelled, yield_to_main_thread
 from .diagnostics import FinalizeExportReport, get_diagnostics_manager
 from .units import get_object_local_to_mm, get_scene_scale_length
 
@@ -75,35 +75,37 @@ def write_3mf_file(
     )
 
     ns = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
-    ET.register_namespace("", ns)
-    model_el = ET.Element(f"{{{ns}}}model", {"unit": "millimeter", "xml:lang": "en-US"})
-    resources_el = ET.SubElement(model_el, f"{{{ns}}}resources")
-    obj_el = ET.SubElement(
-        resources_el,
-        f"{{{ns}}}object",
-        {"id": "1", "type": "model", "name": model_name},
+    safe_name = quoteattr(str(model_name))
+    verts_arr = np.asarray(verts_mm, dtype=np.float64)
+    tris_arr = np.asarray(tris, dtype=np.int64)
+    vert_lines = (
+        f'<vertex x="{float(vx):.6f}" y="{float(vy):.6f}" z="{float(vz):.6f}"/>'
+        for vx, vy, vz in verts_arr
     )
-    mesh_el = ET.SubElement(obj_el, f"{{{ns}}}mesh")
-    verts_el = ET.SubElement(mesh_el, f"{{{ns}}}vertices")
-    for vx, vy, vz in verts_mm:
-        ET.SubElement(
-            verts_el,
-            f"{{{ns}}}vertex",
-            {"x": f"{float(vx):.6f}", "y": f"{float(vy):.6f}", "z": f"{float(vz):.6f}"},
-        )
-
-    tris_el = ET.SubElement(mesh_el, f"{{{ns}}}triangles")
-    for i0, i1, i2 in tris:
-        ET.SubElement(
-            tris_el,
-            f"{{{ns}}}triangle",
-            {"v1": str(int(i0)), "v2": str(int(i1)), "v3": str(int(i2))},
-        )
-
-    build_el = ET.SubElement(model_el, f"{{{ns}}}build")
-    ET.SubElement(build_el, f"{{{ns}}}item", {"objectid": "1"})
-
-    model_xml = ET.tostring(model_el, encoding="utf-8", xml_declaration=True)
+    tri_lines = (
+        f'<triangle v1="{int(i0)}" v2="{int(i1)}" v3="{int(i2)}"/>' for i0, i1, i2 in tris_arr
+    )
+    model_xml_str = "".join(
+        [
+            '<?xml version="1.0" encoding="utf-8"?>\n',
+            f'<model xmlns="{ns}" unit="millimeter" xml:lang="en-US">',
+            "<resources>",
+            f'<object id="1" type="model" name={safe_name}>',
+            "<mesh>",
+            "<vertices>",
+            *vert_lines,
+            "</vertices>",
+            "<triangles>",
+            *tri_lines,
+            "</triangles>",
+            "</mesh>",
+            "</object>",
+            "</resources>",
+            '<build><item objectid="1"/></build>',
+            "</model>",
+        ]
+    )
+    model_xml = model_xml_str.encode("utf-8")
 
     with zipfile.ZipFile(filepath, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types)
@@ -172,6 +174,7 @@ class ManifoldSnapshot:
     face_count: int
     local_to_mm: float
     voxel_size_mm: float
+    volume_scale_mm3: float | None = None
 
 
 def capture_manifold_snapshot(obj, scene) -> ManifoldSnapshot:
@@ -207,6 +210,9 @@ def capture_manifold_snapshot(obj, scene) -> ManifoldSnapshot:
         eval_obj.to_mesh_clear()
 
     local_to_mm, _ = get_object_local_to_mm(obj, scene)
+    scene_scale = get_scene_scale_length(scene)
+    mw = np.array(obj.matrix_world, dtype=np.float64)
+    vol_scale_mm3 = abs(float(np.linalg.det(mw[:3, :3]))) * ((scene_scale * 1000.0) ** 3)
     pg_scene = getattr(scene, "printguard", None)
     voxel_mm = float(getattr(pg_scene, "voxel_size_mm", 0.025)) if pg_scene is not None else 0.025
     return ManifoldSnapshot(
@@ -218,6 +224,7 @@ def capture_manifold_snapshot(obj, scene) -> ManifoldSnapshot:
         face_count=int(face_count),
         local_to_mm=float(local_to_mm),
         voxel_size_mm=voxel_mm,
+        volume_scale_mm3=float(vol_scale_mm3),
     )
 
 
@@ -228,6 +235,7 @@ def audit_manifold_from_arrays(
     local_to_mm: float = 1.0,
     *,
     face_count: int | None = None,
+    volume_scale_mm3: float | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> ManifoldReport:
@@ -276,7 +284,10 @@ def audit_manifold_from_arrays(
         zero_area_faces = 0
         raw_vol = 0.0
 
-    vol_mm3 = raw_vol * (float(local_to_mm) ** 3)
+    eff_vol_scale = (
+        float(volume_scale_mm3) if volume_scale_mm3 is not None else (float(local_to_mm) ** 3)
+    )
+    vol_mm3 = raw_vol * eff_vol_scale
     inverted = raw_vol < 0.0
 
     _check_cancel()
@@ -292,30 +303,31 @@ def audit_manifold_from_arrays(
         e_dir_u = e_dir_u[valid_he]
         e_dir_v = e_dir_v[valid_he]
 
-        u = np.minimum(e_dir_u, e_dir_v).astype(np.int64)
-        v = np.maximum(e_dir_u, e_dir_v).astype(np.int64)
-        is_forward = (e_dir_u < e_dir_v).astype(np.int32)
-        keys = u * np.int64(n_verts) + v
+        if e_dir_u.size > 0:
+            u = np.minimum(e_dir_u, e_dir_v).astype(np.int64)
+            v = np.maximum(e_dir_u, e_dir_v).astype(np.int64)
+            is_forward = (e_dir_u < e_dir_v).astype(np.int32)
+            keys = u * np.int64(n_verts) + v
 
-        order = np.argsort(keys, kind="mergesort")
-        keys_s = keys[order]
-        fwd_s = is_forward[order]
+            order = np.argsort(keys, kind="mergesort")
+            keys_s = keys[order]
+            fwd_s = is_forward[order]
 
-        first_mask = np.empty(len(keys_s), dtype=bool)
-        first_mask[0] = True
-        first_mask[1:] = keys_s[1:] != keys_s[:-1]
-        group_ids = np.cumsum(first_mask) - 1
-        n_tri_edges = int(group_ids[-1]) + 1
+            first_mask = np.empty(len(keys_s), dtype=bool)
+            first_mask[0] = True
+            first_mask[1:] = keys_s[1:] != keys_s[:-1]
+            group_ids = np.cumsum(first_mask) - 1
+            n_tri_edges = int(group_ids[-1]) + 1
 
-        counts = np.bincount(group_ids, minlength=n_tri_edges)
-        fwd_counts = np.bincount(group_ids, weights=fwd_s, minlength=n_tri_edges)
+            counts = np.bincount(group_ids, minlength=n_tri_edges)
+            fwd_counts = np.bincount(group_ids, weights=fwd_s, minlength=n_tri_edges)
 
-        boundary_edges = int(np.sum(counts == 1))
-        # Edge is non-manifold if >2 incident faces or 2 faces have identical half-edge direction
-        non_manifold_edges = int(
-            np.sum((counts > 2) | ((counts == 2) & (fwd_counts != 1)))
-        )
-        tri_edge_keys = keys_s[first_mask]
+            boundary_edges = int(np.sum(counts == 1))
+            # Edge is non-manifold if >2 incident faces or 2 faces have identical half-edge
+            non_manifold_edges = int(np.sum((counts > 2) | ((counts == 2) & (fwd_counts != 1))))
+            tri_edge_keys = keys_s[first_mask]
+        else:
+            tri_edge_keys = np.zeros((0,), dtype=np.int64)
     else:
         tri_edge_keys = np.zeros((0,), dtype=np.int64)
 
@@ -368,15 +380,22 @@ def audit_manifold_from_arrays(
 
     visited = [False] * n_verts
     components = 0
+    bfs_pops = 0
+    last_yield = time.perf_counter()
     for start in range(n_verts):
         if visited[start]:
             continue
         if (start & 16383) == 0:
             _check_cancel()
+            last_yield = yield_to_main_thread(last_yield)
         components += 1
         visited[start] = True
         q: deque[int] = deque([start])
         while q:
+            bfs_pops += 1
+            if (bfs_pops & 8191) == 0:
+                _check_cancel()
+                last_yield = yield_to_main_thread(last_yield)
             u_node = q.popleft()
             for nb_i in adj_list[indptr_list[u_node] : indptr_list[u_node + 1]]:
                 if not visited[nb_i]:
@@ -421,6 +440,7 @@ def audit_manifold(obj, scene) -> ManifoldReport:
         snap.edges,
         local_to_mm=snap.local_to_mm,
         face_count=snap.face_count,
+        volume_scale_mm3=snap.volume_scale_mm3,
     )
 
 
@@ -498,7 +518,9 @@ def _compute_mesh_signed_volume_raw(verts: np.ndarray, tris: np.ndarray) -> floa
     return float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
 
 
-def _compute_mesh_pre_metrics(mesh, local_to_mm: float) -> tuple[int, int, float]:
+def _compute_mesh_pre_metrics(
+    mesh, local_to_mm: float, volume_scale_mm3: float | None = None
+) -> tuple[int, int, float]:
     """Compute ``(vert_count, face_count, abs_volume_mm3)`` via fast vectorized NumPy."""
     n_verts = len(mesh.vertices)
     face_count = len(mesh.polygons)
@@ -518,7 +540,10 @@ def _compute_mesh_pre_metrics(mesh, local_to_mm: float) -> tuple[int, int, float
     tris_2d = tris.reshape((n_tris, 3))
 
     raw_vol = _compute_mesh_signed_volume_raw(verts_3d, tris_2d)
-    return int(n_verts), int(face_count), abs(raw_vol) * (float(local_to_mm) ** 3)
+    eff_vol_scale = (
+        float(volume_scale_mm3) if volume_scale_mm3 is not None else (float(local_to_mm) ** 3)
+    )
+    return int(n_verts), int(face_count), abs(raw_vol) * eff_vol_scale
 
 
 @dataclass
@@ -553,6 +578,7 @@ class FinalizeSnapshot:
     export_filepath: str | None = None
     export_format: str = "STL"
     target_hint_name: str = ""
+    volume_scale_mm3: float | None = None
     extra_cleanup_paths: list[str] = field(default_factory=list)
 
 
@@ -601,6 +627,7 @@ def capture_finalize_snapshot(
     local_to_mm, _ = get_object_local_to_mm(obj, scene)
     scene_scale = get_scene_scale_length(scene)
     mw = np.array(obj.matrix_world, dtype=np.float64)
+    vol_scale_mm3 = abs(float(np.linalg.det(mw[:3, :3]))) * ((scene_scale * 1000.0) ** 3)
     needs_subprocess = bool(voxel_remesh or float(decimate_ratio) < 0.999)
 
     temp_dir = tempfile.mkdtemp(prefix="pg_finalize_")
@@ -613,7 +640,7 @@ def capture_finalize_snapshot(
             tmp_m.color_attributes.remove(tmp_m.color_attributes["PG_ThicknessHeatmap"])
 
         pre_vert_count, pre_face_count, pre_vol_mm3 = _compute_mesh_pre_metrics(
-            tmp_m, local_to_mm
+            tmp_m, local_to_mm, volume_scale_mm3=vol_scale_mm3
         )
 
         in_blend = os.path.join(temp_dir, "in_mesh.blend")
@@ -671,6 +698,7 @@ def capture_finalize_snapshot(
             export_filepath=export_filepath,
             export_format=str(export_format).upper(),
             target_hint_name=f"{obj.name}_PrintReady" if keep_backup else str(obj.name),
+            volume_scale_mm3=float(vol_scale_mm3),
         )
     except Exception:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -725,75 +753,77 @@ def run_finalize_worker(
             snapshot.params_json,
             snapshot.out_meta_json,
         ]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-
-        line_q: queue.Queue[str | None] = queue.Queue()
-
-        def _pump_stdout() -> None:
-            try:
-                assert proc.stdout is not None
-                for raw in proc.stdout:
-                    line_q.put(raw.rstrip("\r\n"))
-            finally:
-                line_q.put(None)
-
-        reader = threading.Thread(target=_pump_stdout, name="PG_FinalizeStdout", daemon=True)
-        reader.start()
-
-        eof_seen = False
+        stderr_log_path = os.path.join(snapshot.temp_dir, "worker_stderr.log")
+        stderr_fh = open(stderr_log_path, "w+", encoding="utf-8")
         try:
-            while not eof_seen:
-                _check_cancel()
-                try:
-                    line = line_q.get(timeout=0.05)
-                except queue.Empty:
-                    if proc.poll() is not None and eof_seen:
-                        break
-                    continue
-                if line is None:
-                    eof_seen = True
-                    break
-                if line.startswith("PG_PROGRESS:"):
-                    parts = line.split(":", 2)
-                    if len(parts) == 3:
-                        try:
-                            _report(float(parts[1]), parts[2])
-                        except ValueError:
-                            pass
-        except JobCancelled:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=1.5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=1.5)
-            raise
-        finally:
-            if proc.stdout is not None:
-                try:
-                    proc.stdout.close()
-                except OSError:
-                    pass
-            reader.join(timeout=0.5)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+                text=True,
+                bufsize=1,
+            )
 
-        stderr_txt = ""
-        if proc.stderr is not None:
+            line_q: queue.Queue[str | None] = queue.Queue()
+
+            def _pump_stdout() -> None:
+                try:
+                    assert proc.stdout is not None
+                    for raw in proc.stdout:
+                        line_q.put(raw.rstrip("\r\n"))
+                finally:
+                    line_q.put(None)
+
+            reader = threading.Thread(target=_pump_stdout, name="PG_FinalizeStdout", daemon=True)
+            reader.start()
+
+            eof_seen = False
             try:
-                stderr_txt = proc.stderr.read()
+                while not eof_seen:
+                    _check_cancel()
+                    try:
+                        line = line_q.get(timeout=0.05)
+                    except queue.Empty:
+                        if proc.poll() is not None and eof_seen:
+                            break
+                        continue
+                    if line is None:
+                        eof_seen = True
+                        break
+                    if line.startswith("PG_PROGRESS:"):
+                        parts = line.split(":", 2)
+                        if len(parts) == 3:
+                            try:
+                                _report(float(parts[1]), parts[2])
+                            except ValueError:
+                                pass
+            except JobCancelled:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.5)
+                raise
             finally:
-                proc.stderr.close()
-        rc = proc.wait()
-        _check_cancel()
-        if rc != 0:
-            err_tail = (stderr_txt or "").strip()[-600:]
-            raise RuntimeError(f"Background remesh exited with code {rc}: {err_tail}")
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+                reader.join(timeout=0.5)
+
+            rc = proc.wait()
+            _check_cancel()
+            if rc != 0:
+                stderr_fh.flush()
+                stderr_fh.seek(0)
+                stderr_txt = stderr_fh.read()
+                err_tail = (stderr_txt or "").strip()[-600:]
+                raise RuntimeError(f"Background remesh exited with code {rc}: {err_tail}")
+        finally:
+            stderr_fh.close()
 
         with open(snapshot.out_meta_json, encoding="utf-8") as fh:
             meta = json.load(fh)
@@ -805,21 +835,9 @@ def run_finalize_worker(
             edges = npz["edges"].copy()
         out_blend = snapshot.out_blend
     else:
-        verts = (
-            snapshot.verts
-            if snapshot.verts is not None
-            else np.zeros((0, 3), dtype=np.float32)
-        )
-        tris = (
-            snapshot.tris
-            if snapshot.tris is not None
-            else np.zeros((0, 3), dtype=np.int32)
-        )
-        edges = (
-            snapshot.edges
-            if snapshot.edges is not None
-            else np.zeros((0, 2), dtype=np.int32)
-        )
+        verts = snapshot.verts if snapshot.verts is not None else np.zeros((0, 3), dtype=np.float32)
+        tris = snapshot.tris if snapshot.tris is not None else np.zeros((0, 3), dtype=np.int32)
+        edges = snapshot.edges if snapshot.edges is not None else np.zeros((0, 2), dtype=np.int32)
         face_count = int(snapshot.pre_face_count)
         if _compute_mesh_signed_volume_raw(verts, tris) < 0.0 and tris.shape[0] > 0:
             tris = tris[:, [0, 2, 1]].copy()
@@ -833,6 +851,7 @@ def run_finalize_worker(
         edges,
         local_to_mm=snapshot.local_to_mm,
         face_count=face_count,
+        volume_scale_mm3=snapshot.volume_scale_mm3,
         progress_cb=lambda f, s: _report(0.78 + 0.14 * f, s),
         cancel_event=cancel_event,
     )
@@ -859,10 +878,15 @@ def run_finalize_worker(
         else:
             verts_world_mm = np.zeros((0, 3), dtype=np.float64)
 
+        det3 = float(np.linalg.det(snapshot.matrix_world[:3, :3]))
+        export_tris = tris[:, [0, 2, 1]] if (det3 < 0.0 and tris.shape[0] > 0) else tris
+
         if fmt == "STL":
-            write_binary_stl_file(export_path, verts_world_mm, tris)
+            write_binary_stl_file(export_path, verts_world_mm, export_tris)
         else:
-            write_3mf_file(export_path, verts_world_mm, tris, model_name=snapshot.target_hint_name)
+            write_3mf_file(
+                export_path, verts_world_mm, export_tris, model_name=snapshot.target_hint_name
+            )
         file_size_bytes = os.path.getsize(export_path) if os.path.isfile(export_path) else 0
 
     vol_delta_pct = (
@@ -1046,9 +1070,12 @@ def finalize_object(
     _strip_highlight_attributes(target.data)
 
     local_to_mm, _ = get_object_local_to_mm(target, scene)
+    scene_scale = get_scene_scale_length(scene)
+    mw = np.array(target.matrix_world, dtype=np.float64)
+    vol_scale_mm3 = abs(float(np.linalg.det(mw[:3, :3]))) * ((scene_scale * 1000.0) ** 3)
     safe_scale = max(local_to_mm, 1e-6)
     pre_vert_count, pre_face_count, pre_vol_mm3 = _compute_mesh_pre_metrics(
-        target.data, local_to_mm
+        target.data, local_to_mm, volume_scale_mm3=vol_scale_mm3
     )
 
     view_layer = (
@@ -1098,9 +1125,7 @@ def finalize_object(
     _strip_highlight_attributes(target.data)
     report = audit_manifold(target, scene)
     vol_delta_pct = (
-        100.0 * (report.volume_mm3 - pre_vol_mm3) / pre_vol_mm3
-        if pre_vol_mm3 > 1e-6
-        else 0.0
+        100.0 * (report.volume_mm3 - pre_vol_mm3) / pre_vol_mm3 if pre_vol_mm3 > 1e-6 else 0.0
     )
     fin_rep = FinalizeExportReport(
         object_name=str(target.name),
@@ -1230,25 +1255,35 @@ def export_for_print(
         depsgraph = bpy.context.evaluated_depsgraph_get()
         eval_obj = obj.evaluated_get(depsgraph)
         mesh_eval = eval_obj.to_mesh()
-        mesh_eval.calc_loop_triangles()
+        try:
+            mesh_eval.calc_loop_triangles()
 
-        n_verts = len(mesh_eval.vertices)
-        verts_local = np.empty(n_verts * 3, dtype=np.float32)
-        mesh_eval.vertices.foreach_get("co", verts_local)
-        verts_3d = verts_local.reshape((n_verts, 3))
+            n_verts = len(mesh_eval.vertices)
+            verts_local = np.empty(n_verts * 3, dtype=np.float32)
+            if n_verts > 0:
+                mesh_eval.vertices.foreach_get("co", verts_local)
+            verts_3d = verts_local.reshape((n_verts, 3))
 
-        # Transform to world-space millimeters
-        mw = np.array(obj.matrix_world, dtype=np.float64)
-        ones = np.ones((n_verts, 1), dtype=np.float64)
-        verts_h = np.hstack([verts_3d.astype(np.float64), ones])
-        verts_world_mm = (verts_h @ mw.T)[:, :3] * mm_global_scale
+            # Transform to world-space millimeters
+            mw = np.array(obj.matrix_world, dtype=np.float64)
+            if n_verts > 0:
+                ones = np.ones((n_verts, 1), dtype=np.float64)
+                verts_h = np.hstack([verts_3d.astype(np.float64), ones])
+                verts_world_mm = (verts_h @ mw.T)[:, :3] * mm_global_scale
+            else:
+                verts_world_mm = np.zeros((0, 3), dtype=np.float64)
 
-        n_tris = len(mesh_eval.loop_triangles)
-        tris = np.empty(n_tris * 3, dtype=np.int32)
-        mesh_eval.loop_triangles.foreach_get("vertices", tris)
-        tris_2d = tris.reshape((n_tris, 3))
+            n_tris = len(mesh_eval.loop_triangles)
+            tris = np.empty(n_tris * 3, dtype=np.int32)
+            if n_tris > 0:
+                mesh_eval.loop_triangles.foreach_get("vertices", tris)
+            tris_2d = tris.reshape((n_tris, 3))
+        finally:
+            eval_obj.to_mesh_clear()
 
-        eval_obj.to_mesh_clear()
+        det3 = float(np.linalg.det(mw[:3, :3]))
+        if det3 < 0.0 and tris_2d.shape[0] > 0:
+            tris_2d = tris_2d[:, [0, 2, 1]]
         write_3mf_file(filepath, verts_world_mm, tris_2d, model_name=obj.name)
         _update_export_telemetry(obj, filepath, fmt)
         return filepath

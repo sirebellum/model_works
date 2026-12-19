@@ -35,6 +35,7 @@ from ..state.properties import (
     set_pick_mode_active,
 )
 from ..viewport.overlay import update_heatmap_overlay
+from ._common import active_mesh_object, ensure_object_mode
 from .async_modal import PG_AsyncModalMixin
 from .selection_ops import request_stop_pick_mode
 
@@ -46,13 +47,6 @@ def _store_audit_report(pg_obj, report) -> None:
     pg_obj.audit_boundary = int(report.boundary_edges)
     pg_obj.audit_loose = int(report.loose_verts + report.loose_edges)
     pg_obj.audit_volume_mm3 = float(report.volume_mm3)
-
-
-def _active_mesh_object(context):
-    obj = getattr(context, "active_object", None) or getattr(context, "object", None)
-    if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
-        return None
-    return obj
 
 
 def _flush_deferred_edits_if_needed(obj, scene) -> None:
@@ -76,14 +70,15 @@ class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         if len(obj.data.vertices) < 10_000:
             return None
@@ -96,13 +91,14 @@ class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
             payload.edges,
             local_to_mm=payload.local_to_mm,
             face_count=payload.face_count,
+            volume_scale_mm3=payload.volume_scale_mm3,
             progress_cb=progress_cb,
             cancel_event=cancel_event,
         )
 
     def finish_async(self, context, payload, report):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload.obj_name) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload.obj_name) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         return self._commit_audit(obj, scene, report)
@@ -153,10 +149,11 @@ class PG_OT_manifold_audit(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         report = audit_manifold(obj, scene)
         return self._commit_audit(obj, scene, report)
@@ -172,14 +169,15 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         obj_key = obj.data.as_pointer()
         cancel_pending_stack_request(obj_key)
@@ -209,11 +207,9 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
     def cleanup_async_payload(self, payload: FinalizeSnapshot) -> None:
         cleanup_finalize_snapshot(payload)
 
-    def finish_async(
-        self, context, payload: FinalizeSnapshot, result: FinalizeResult
-    ):
+    def finish_async(self, context, payload: FinalizeSnapshot, result: FinalizeResult):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload.obj_name) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload.obj_name) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             cleanup_finalize_snapshot(payload)
             return {"CANCELLED"}
@@ -246,10 +242,11 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         pg_scene = scene.printguard
 
@@ -266,9 +263,7 @@ class PG_OT_finalize_mesh(PG_AsyncModalMixin, Operator):
             ),
             diag_out=diag_out,
         )
-        return self._finish_finalize_ui(
-            target, scene, report, diag_out.get("finalize_report")
-        )
+        return self._finish_finalize_ui(target, scene, report, diag_out.get("finalize_report"))
 
 
 class PG_OT_export_print(PG_AsyncModalMixin, Operator):
@@ -287,11 +282,11 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def invoke(self, context, event):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         wm = getattr(context, "window_manager", None)
         if obj is None or scene is None or wm is None:
@@ -305,10 +300,11 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
         return {"RUNNING_MODAL"}
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         obj_key = obj.data.as_pointer()
         cancel_pending_stack_request(obj_key)
@@ -343,11 +339,9 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
     def cleanup_async_payload(self, payload: FinalizeSnapshot) -> None:
         cleanup_finalize_snapshot(payload)
 
-    def finish_async(
-        self, context, payload: FinalizeSnapshot, result: FinalizeResult
-    ):
+    def finish_async(self, context, payload: FinalizeSnapshot, result: FinalizeResult):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload.obj_name) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload.obj_name) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             cleanup_finalize_snapshot(payload)
             return {"CANCELLED"}
@@ -389,10 +383,11 @@ class PG_OT_export_print(PG_AsyncModalMixin, Operator):
         ):
             return self.start_async_modal(context)
 
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         _flush_deferred_edits_if_needed(obj, scene)
         pg_scene = scene.printguard
 

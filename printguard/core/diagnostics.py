@@ -352,7 +352,7 @@ def format_thickening_report(r: ThickeningModeReport) -> str:
     lines = [
         _header("Thickening"),
         f'Region: "{r.region_name}"{status} | Mode: {r.mode} | '
-        f'Time: {_fmt(r.exec_time_ms, ".2f")} ms',
+        f"Time: {_fmt(r.exec_time_ms, '.2f')} ms",
     ]
 
     sel = r.selection
@@ -485,9 +485,7 @@ def format_finalize_report(r: FinalizeExportReport) -> str:
     ]
     if r.export_path:
         size_kb = r.file_size_bytes / 1024.0
-        lines.append(
-            f"Export    : {r.export_format} | {r.export_path} ({_fmt(size_kb, '.1f')} KB)"
-        )
+        lines.append(f"Export    : {r.export_format} | {r.export_path} ({_fmt(size_kb, '.1f')} KB)")
     lines.append(_footer())
     return "\n".join(lines)
 
@@ -569,17 +567,42 @@ class DiagnosticsManager:
         self._last_emit_ts: dict[str, float] = {}
         self._pending_trailing: dict[str, tuple[str, bool, bool]] = {}
         self._timer_registered: bool = False
+        self._timer_cb: Any = None
 
     def clear(self) -> None:
-        """Clear all stored diagnostic state."""
+        """Clear all stored diagnostic state and cancel any pending flush timer."""
+        if self._timer_cb is not None and bpy is not None:
+            timers = getattr(bpy.app, "timers", None)
+            if timers is not None:
+                try:
+                    if timers.is_registered(self._timer_cb):
+                        timers.unregister(self._timer_cb)
+                except ValueError:
+                    pass
+        self._timer_registered = False
+        self._timer_cb = None
         self._stores.clear()
         self._last_emit_ts.clear()
         self._pending_trailing.clear()
+
+    def prune_dead_stores(self) -> None:
+        """Remove diagnostic stores for Mesh datablock pointers no longer in ``bpy.data.meshes``."""
+        if bpy is None or not self._stores:
+            return
+        meshes = getattr(bpy.data, "meshes", None)
+        if meshes is None:
+            return
+        live_ptrs = {m.as_pointer() for m in meshes}
+        dead = [k for k in self._stores if isinstance(k, int) and k not in live_ptrs]
+        for k in dead:
+            self._stores.pop(k, None)
 
     def get_store(self, obj_key: Any) -> ObjectDiagnosticsStore:
         """Return or create the diagnostic store for ``obj_key``."""
         store = self._stores.get(obj_key)
         if store is None:
+            if len(self._stores) > 8:
+                self.prune_dead_stores()
             store = ObjectDiagnosticsStore()
             self._stores[obj_key] = store
         return store
@@ -590,9 +613,7 @@ class DiagnosticsManager:
     def record_thickness(self, obj_key: Any, report: ThicknessAnalysisReport) -> None:
         self.get_store(obj_key).thickness = report
 
-    def record_smart_click(
-        self, obj_key: Any, region_name: str, stats: dict[str, int]
-    ) -> None:
+    def record_smart_click(self, obj_key: Any, region_name: str, stats: dict[str, int]) -> None:
         self.get_store(obj_key).smart_click_by_region[region_name] = dict(stats)
 
     def record_stack(self, obj_key: Any, report: StackSummaryReport) -> None:
@@ -656,6 +677,10 @@ class DiagnosticsManager:
                 for r in reports
                 if r.enabled and r.selection is not None
             ]
+            if not sel_blocks:
+                sel_blocks = [
+                    format_selection_report(r.selection) for r in reports if r.selection is not None
+                ]
             return "\n".join(sel_blocks)
         raise ValueError(f"Unsupported diagnostic report section: {section!r}")
 
@@ -668,6 +693,7 @@ class DiagnosticsManager:
 
         def _flush_cb() -> float | None:
             self._timer_registered = False
+            self._timer_cb = None
             now = time.monotonic()
             pending = dict(self._pending_trailing)
             self._pending_trailing.clear()
@@ -677,6 +703,7 @@ class DiagnosticsManager:
             return None
 
         self._timer_registered = True
+        self._timer_cb = _flush_cb
         timers.register(_flush_cb, first_interval=max(delay_sec, 0.05))
 
     def _write_channels(

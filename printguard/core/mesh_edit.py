@@ -9,7 +9,11 @@ import numpy as np
 
 from .async_jobs import JobCancelled, ProgressCallback
 from .deform import compute_thickness_eligibility
-from .geodesic import compute_falloff_weights, compute_geodesic_distances
+from .geodesic import (
+    CREASE_BEVEL_WINDOW_MM,
+    compute_falloff_weights,
+    compute_geodesic_distances,
+)
 from .mesh_cache import (
     CachedMeshEntry,
     MeshGraph,
@@ -64,6 +68,7 @@ class DeleteHighlightedPayload:
     old_outward_hit_mask: np.ndarray | None
     thicken_threshold_enabled: bool = False
     thicken_threshold_mm: float = 0.7
+    crease_width_mm: float = CREASE_BEVEL_WINDOW_MM
 
 
 @dataclass
@@ -368,19 +373,13 @@ def apply_mesh_arrays_to_object(obj, verts: np.ndarray, tris: np.ndarray) -> Non
     n_tris = int(tris.shape[0])
     if n_verts > 0:
         mesh.vertices.add(n_verts)
-        mesh.vertices.foreach_set(
-            "co", np.ascontiguousarray(verts, dtype=np.float32).ravel()
-        )
+        mesh.vertices.foreach_set("co", np.ascontiguousarray(verts, dtype=np.float32).ravel())
     if n_tris > 0:
         n_loops = n_tris * 3
         mesh.loops.add(n_loops)
-        mesh.loops.foreach_set(
-            "vertex_index", np.ascontiguousarray(tris, dtype=np.int32).ravel()
-        )
+        mesh.loops.foreach_set("vertex_index", np.ascontiguousarray(tris, dtype=np.int32).ravel())
         mesh.polygons.add(n_tris)
-        mesh.polygons.foreach_set(
-            "loop_start", np.arange(0, n_loops, 3, dtype=np.int32)
-        )
+        mesh.polygons.foreach_set("loop_start", np.arange(0, n_loops, 3, dtype=np.int32))
         mesh.polygons.foreach_set("loop_total", np.full(n_tris, 3, dtype=np.int32))
 
     mesh.update(calc_edges=True)
@@ -416,13 +415,14 @@ def run_delete_highlighted_worker(
     _check_cancel()
     _report(0.18, "Resolving highlighted region...")
     n_old_verts = int(graph.verts.shape[0])
-    max_radius = float(payload.spread_mm) + float(payload.falloff_mm)
+    max_radius = float(payload.spread_mm)
     dists = compute_geodesic_distances(
         graph,
         payload.seeds,
         max_radius_mm=max_radius,
         crease_stop_enabled=payload.crease_stop_enabled,
         crease_angle_deg=payload.crease_angle_deg,
+        crease_width_mm=payload.crease_width_mm,
         cancel_event=cancel_event,
     )
     weights = compute_falloff_weights(dists, payload.spread_mm, payload.falloff_mm)
@@ -476,9 +476,7 @@ def run_delete_highlighted_worker(
         _check_cancel()
         _report(0.84, "Updating local wall-thickness near cut...")
         n_new = int(new_graph.verts.shape[0])
-        new_thickness = np.full(
-            n_new, max(float(payload.safe_mm) * 2.0, 2.0), dtype=np.float32
-        )
+        new_thickness = np.full(n_new, max(float(payload.safe_mm) * 2.0, 2.0), dtype=np.float32)
         kept_old_mask = del_res.old_to_new >= 0
         kept_new_idx = del_res.old_to_new[kept_old_mask]
         new_thickness[kept_new_idx] = payload.old_thickness_mm[kept_old_mask]
@@ -503,9 +501,7 @@ def run_delete_highlighted_worker(
                 new_graph.normals[recast_idx],
                 local_to_mm=new_graph.local_to_mm,
                 max_dist_mm=max_dist_mm,
-                raycast_fn=lambda ro, rd, md, **kw: raycast_bvh_blender(
-                    new_bvh, ro, rd, md, **kw
-                ),
+                raycast_fn=lambda ro, rd, md, **kw: raycast_bvh_blender(new_bvh, ro, rd, md, **kw),
                 cancel_event=cancel_event,
             )
             new_thickness[recast_idx] = recast_thick
@@ -525,9 +521,7 @@ def run_delete_highlighted_worker(
                 if new_outward_mask is not None:
                     new_outward_mask[recast_idx] = recast_ao < 0.6
 
-        world_normals = _local_normals_to_world_mat3(
-            payload.world_normal_mat3, new_graph.normals
-        )
+        world_normals = _local_normals_to_world_mat3(payload.world_normal_mat3, new_graph.normals)
         new_support_risk, new_overhang = compute_support_risk(
             new_thickness,
             world_normals,

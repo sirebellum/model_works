@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .diagnostics import get_diagnostics_manager
-from .geodesic import evaluate_selection_history, flood_thin_region
+from .geodesic import CREASE_BEVEL_WINDOW_MM, evaluate_selection_history
 from .mesh_cache import CachedMeshEntry, get_mesh_cache
 from .thickness import analyze_blender_object
 
@@ -187,7 +187,11 @@ def pick_seed_from_ray(
         .strip()
     )
 
-    def _eval_history_for_region(target_reg, hist: list[dict[str, object]]) -> list[int]:
+    def _eval_history_for_region(
+        target_reg,
+        hist: list[dict[str, object]],
+        stats_out: dict[str, int] | None = None,
+    ) -> list[int]:
         return evaluate_selection_history(
             entry.graph,
             entry.thickness_mm,
@@ -196,10 +200,12 @@ def pick_seed_from_ray(
             falloff_mm=float(target_reg.falloff_mm),
             crease_stop_enabled=bool(target_reg.crease_stop_enabled),
             crease_angle_deg=float(target_reg.crease_angle_deg),
+            crease_width_mm=float(getattr(target_reg, "crease_width_mm", CREASE_BEVEL_WINDOW_MM)),
             danger_mm=float(pg_scene.danger_mm),
             safe_mm=float(pg_scene.safe_mm),
             thicken_threshold_enabled=bool(target_reg.thicken_threshold_enabled),
             thicken_threshold_mm=float(target_reg.thicken_threshold_mm),
+            stats_out=stats_out,
         )
 
     def _resolve_target_region():
@@ -225,22 +231,6 @@ def pick_seed_from_ray(
         if existing_seeds or history:
             if not history and existing_seeds:
                 history = [{"op": "SEED_SET", "vertices": list(existing_seeds)}]
-            if use_smart and entry.thickness_mm is not None:
-                flood_thresh = resolve_smart_click_threshold_mm(
-                    pg_scene, reg, flood_limit=eff_limit
-                )
-                flooded = flood_thin_region(
-                    entry.graph,
-                    hit_vert,
-                    entry.thickness_mm,
-                    threshold_mm=flood_thresh,
-                    max_radius_mm=max(float(reg.spread_mm) * 3.0, 25.0),
-                    crease_stop_enabled=bool(reg.crease_stop_enabled),
-                    crease_angle_deg=float(reg.crease_angle_deg),
-                    stats_out=flood_stats,
-                )
-                flooded_count = len(flooded)
-
             rem_entry: dict[str, object] = {
                 "op": "REMOVE",
                 "vertex": int(hit_vert),
@@ -248,7 +238,10 @@ def pick_seed_from_ray(
                 "flood_limit": eff_limit,
             }
             cand_history = [*history, rem_entry]
-            new_seeds = _eval_history_for_region(reg, cand_history)
+            new_seeds = _eval_history_for_region(
+                reg, cand_history, stats_out=(flood_stats if use_smart else None)
+            )
+            flooded_count = int(flood_stats.get("flooded_count", 0))
             if set(new_seeds) != set(existing_seeds):
                 final_history = cand_history
                 final_seeds = new_seeds
@@ -295,25 +288,6 @@ def pick_seed_from_ray(
             )
             history = []
 
-        if use_smart and entry.thickness_mm is not None:
-            flood_thresh = resolve_smart_click_threshold_mm(
-                pg_scene, reg, flood_limit=eff_limit
-            )
-            flooded = flood_thin_region(
-                entry.graph,
-                hit_vert,
-                entry.thickness_mm,
-                threshold_mm=flood_thresh,
-                max_radius_mm=max(float(reg.spread_mm) * 3.0, 25.0),
-                crease_stop_enabled=bool(reg.crease_stop_enabled),
-                crease_angle_deg=float(reg.crease_angle_deg),
-                stats_out=flood_stats,
-            )
-            flooded_count = len(flooded)
-            get_diagnostics_manager().record_smart_click(
-                obj.data.as_pointer(), reg.name, flood_stats
-            )
-
         add_entry: dict[str, object] = {
             "op": "ADD",
             "vertex": int(hit_vert),
@@ -321,7 +295,14 @@ def pick_seed_from_ray(
             "flood_limit": eff_limit,
         }
         new_history = [*history, add_entry]
-        new_seeds = _eval_history_for_region(reg, new_history)
+        new_seeds = _eval_history_for_region(
+            reg, new_history, stats_out=(flood_stats if use_smart else None)
+        )
+        if use_smart and entry.thickness_mm is not None:
+            flooded_count = int(flood_stats.get("flooded_count", 0))
+            get_diagnostics_manager().record_smart_click(
+                obj.data.as_pointer(), reg.name, flood_stats
+            )
         set_region_selection_history(reg, new_history)
         set_region_seeds(reg, new_seeds, preserve_history=True)
         reg.seed_normal = tuple(float(c) for c in entry.graph.normals[hit_vert])
@@ -363,6 +344,8 @@ def _world_ray_to_local(
     """Transform a world-space ray into ``obj`` local space."""
     if Vector is None:
         raise RuntimeError("World ray conversion requires mathutils.Vector")
+    if hasattr(obj.matrix_world, "is_invertible") and not obj.matrix_world.is_invertible:
+        return None
     inv_mw = obj.matrix_world.inverted()
     origin_w = Vector(tuple(float(v) for v in ray_origin_world))
     dir_w = Vector(tuple(float(v) for v in ray_dir_world))

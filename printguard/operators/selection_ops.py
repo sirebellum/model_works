@@ -29,12 +29,13 @@ from ..core.picking import (
     sample_thickness_from_world_ray,
 )
 from ..core.thickness import (
+    SUPPORT_RISK_THRESHOLD,
     analyze_blender_object,
     capture_analysis_snapshot,
     commit_analysis_result,
     run_analysis_worker,
 )
-from ..core.units import get_object_local_to_mm
+from ..core.units import compute_world_normal_mat3, get_object_local_to_mm
 from ..state.properties import (
     _mark_self_geometry_update,
     _sync_object_analysis_stats,
@@ -51,19 +52,21 @@ from ..state.properties import (
     pause_model_edits_for_picking,
     request_stop_threshold_pick_mode,
     resume_model_edits_after_picking,
-    set_active_region_index_silent,
     set_pick_mode_active,
     set_pick_modifier_deferred,
     set_region_seeds,
     set_region_selection_history,
     set_threshold_pick_mode_active,
+    suppress_stack_updates,
     update_selection_preview_on_object,
 )
 from ..viewport.overlay import (
     get_ghost_manager,
+    tag_ui_regions_redraw,
     tag_viewports_redraw,
     update_heatmap_overlay,
 )
+from ._common import active_mesh_object, ensure_object_mode
 from .async_modal import PG_AsyncModalMixin
 
 __all__ = [
@@ -146,8 +149,7 @@ def _find_3d_window_region_under_mouse(context, mouse_x: int, mouse_y: int):
 
     for area in areas:
         if not (
-            area.x <= mouse_x < area.x + area.width
-            and area.y <= mouse_y < area.y + area.height
+            area.x <= mouse_x < area.x + area.width and area.y <= mouse_y < area.y + area.height
         ):
             continue
         # If pointer is over any UI chrome (N-Panel, Tools, Header, etc.), pass through to UI
@@ -161,6 +163,7 @@ def _find_3d_window_region_under_mouse(context, mouse_x: int, mouse_y: int):
                 if rv3d is not None:
                     return area, reg, rv3d
     return None, None, None
+
 
 _NAV_EVENTS = {
     "MIDDLEMOUSE",
@@ -186,13 +189,6 @@ _NAV_EVENTS = {
 }
 
 
-def _active_mesh_object(context):
-    obj = getattr(context, "active_object", None) or getattr(context, "object", None)
-    if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
-        return None
-    return obj
-
-
 class _ModalPickBase:
     """Shared viewport cursor, status bar, and background analysis prep for modal pickers."""
 
@@ -209,6 +205,7 @@ class _ModalPickBase:
         self._cursor_active: bool = False
         self._stop_timer = None
         self._modal_added: bool = False
+        self._prep_last_ui_state: tuple[int, str] | None = None
 
     def _start_prep_job(self, context, obj, scene) -> bool:
         """Start background analysis prep job; return False if busy."""
@@ -237,6 +234,7 @@ class _ModalPickBase:
             return False
         self._prep_obj_name = obj.name
         self._prep_job = job
+        self._prep_last_ui_state = None
         try:
             self._prep_timer = wm.event_timer_add(0.05, window=getattr(context, "window", None))
             wm.progress_begin(0, 100)
@@ -247,7 +245,7 @@ class _ModalPickBase:
                 wm.modal_handler_add(self)
                 self._modal_added = True
             job.start()
-            tag_viewports_redraw()
+            tag_ui_regions_redraw()
         except Exception:
             self._cleanup_prep(context)
             raise
@@ -321,12 +319,17 @@ class _ModalPickBase:
         prog, status = self._prep_job.get_state()
         pct = int(round(prog * 100.0))
         wm = getattr(context, "window_manager", None)
+        if not self._prep_job.is_done():
+            ui_state = (pct, status)
+            if ui_state != getattr(self, "_prep_last_ui_state", None):
+                self._prep_last_ui_state = ui_state
+                if wm is not None and self._prep_progress_open:
+                    wm.progress_update(pct)
+                self._set_header_msg(context, f"PrintGuard: {status} ({pct}%) — Esc to cancel")
+                tag_ui_regions_redraw()
+            return {"RUNNING_MODAL"}
         if wm is not None and self._prep_progress_open:
             wm.progress_update(pct)
-        if not self._prep_job.is_done():
-            self._set_header_msg(context, f"PrintGuard: {status} ({pct}%) — Esc to cancel")
-            tag_viewports_redraw()
-            return {"RUNNING_MODAL"}
 
         job = self._prep_job
         self._cleanup_prep(context)
@@ -338,7 +341,7 @@ class _ModalPickBase:
             self.report({"ERROR"}, f"Analysis failed: {job.error}")
             return {"CANCELLED"}
 
-        obj = bpy.data.objects.get(self._prep_obj_name) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(self._prep_obj_name) or active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             self._finish(context)
@@ -366,7 +369,7 @@ class PG_OT_pick_region(_ModalPickBase, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         area = getattr(context, "area", None)
         return (
             obj is not None
@@ -378,7 +381,7 @@ class PG_OT_pick_region(_ModalPickBase, Operator):
 
     def invoke(self, context, event):
         global _PICK_STOP_REQUESTED, _PICK_RESUME_HANDLED
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         wm = getattr(context, "window_manager", None)
         if obj is None or scene is None or wm is None:
@@ -428,13 +431,11 @@ class PG_OT_pick_region(_ModalPickBase, Operator):
         if held == is_pick_modifier_deferred():
             return
         set_pick_modifier_deferred(held)
-        obj = (
-            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
-            or _active_mesh_object(context)
+        obj = bpy.data.objects.get(getattr(self, "_pick_obj_name", "")) or active_mesh_object(
+            context
         )
-        scene = (
-            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
-            or getattr(context, "scene", None)
+        scene = bpy.data.scenes.get(getattr(self, "_pick_scene_name", "")) or getattr(
+            context, "scene", None
         )
         if obj is not None and scene is not None:
             if held:
@@ -472,19 +473,14 @@ class PG_OT_pick_region(_ModalPickBase, Operator):
         self._cleanup_prep(context)
         self._remove_stop_timer(context)
         self._set_modal_cursor(context, False)
-        window = getattr(context, "window", None)
-        if window is not None:
-            window.cursor_modal_restore()
         already_handled = _PICK_RESUME_HANDLED
         reset_pick_mode_state()
         self._set_header_msg(context, None)
-        target_obj = (
-            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
-            or _active_mesh_object(context)
-        )
-        target_scene = (
-            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
-            or getattr(context, "scene", None)
+        target_obj = bpy.data.objects.get(
+            getattr(self, "_pick_obj_name", "")
+        ) or active_mesh_object(context)
+        target_scene = bpy.data.scenes.get(getattr(self, "_pick_scene_name", "")) or getattr(
+            context, "scene", None
         )
         if not already_handled and target_obj is not None and target_scene is not None:
             resume_model_edits_after_picking(target_obj, target_scene, allow_async=True)
@@ -545,7 +541,7 @@ class PG_OT_pick_region(_ModalPickBase, Operator):
             _, win_reg, rv3d = _find_3d_window_region_under_mouse(
                 context, int(event.mouse_x), int(event.mouse_y)
             )
-            obj = _active_mesh_object(context)
+            obj = active_mesh_object(context)
             scene = getattr(context, "scene", None)
             if win_reg is None or rv3d is None or obj is None or scene is None:
                 # Pointer is over N-Panel / Header / another area: let normal UI click through
@@ -601,7 +597,7 @@ class PG_OT_pick_threshold(_ModalPickBase, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None or len(obj.data.vertices) == 0:
             return False
         pg = obj.printguard
@@ -616,7 +612,7 @@ class PG_OT_pick_threshold(_ModalPickBase, Operator):
         if bpy.app.background:
             return {"CANCELLED"}
 
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         wm = getattr(context, "window_manager", None)
         if obj is None or scene is None or wm is None:
@@ -630,7 +626,8 @@ class PG_OT_pick_threshold(_ModalPickBase, Operator):
         set_threshold_pick_mode_active(True)
         reg = pg_obj.regions[idx]
         if not reg.thicken_threshold_enabled:
-            reg.thicken_threshold_enabled = True
+            with suppress_stack_updates():
+                reg.thicken_threshold_enabled = True
 
         self._init_modal_state(obj, scene)
         self._region_idx = idx
@@ -667,9 +664,6 @@ class PG_OT_pick_threshold(_ModalPickBase, Operator):
         self._cleanup_prep(context)
         self._remove_stop_timer(context)
         self._set_modal_cursor(context, False)
-        window = getattr(context, "window", None)
-        if window is not None:
-            window.cursor_modal_restore()
         set_threshold_pick_mode_active(False)
         self._set_header_msg(context, None)
         tag_viewports_redraw()
@@ -685,13 +679,11 @@ class PG_OT_pick_threshold(_ModalPickBase, Operator):
         if self._prep_job is not None:
             return self._handle_prep_modal(context, event)
 
-        obj = (
-            bpy.data.objects.get(getattr(self, "_pick_obj_name", ""))
-            or _active_mesh_object(context)
+        obj = bpy.data.objects.get(getattr(self, "_pick_obj_name", "")) or active_mesh_object(
+            context
         )
-        scene = (
-            bpy.data.scenes.get(getattr(self, "_pick_scene_name", ""))
-            or getattr(context, "scene", None)
+        scene = bpy.data.scenes.get(getattr(self, "_pick_scene_name", "")) or getattr(
+            context, "scene", None
         )
 
         if event.type == "TIMER":
@@ -781,11 +773,11 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
@@ -795,6 +787,7 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
         if not need_analysis:
             # Already analyzed: selecting mask is a fast vectorized numpy op
             return None
+        ensure_object_mode(obj)
         snapshot = capture_analysis_snapshot(
             obj,
             scene,
@@ -818,7 +811,7 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
             cancel_event=cancel_event,
         )
         if payload["use_support_risk"]:
-            mask = res.support_risk >= 0.45
+            mask = res.support_risk >= SUPPORT_RISK_THRESHOLD
         else:
             mask = res.thickness_mm < payload["danger_mm"]
         seeds = np.flatnonzero(mask).astype(int).tolist()
@@ -826,7 +819,7 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         commit_analysis_result(obj, scene, result["analysis"])
@@ -839,16 +832,17 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
             self.report({"INFO"}, "No vertices fell below the fragility threshold")
             return {"CANCELLED"}
 
-        reg = pg_obj.regions.add()
-        reg.name = "Auto Fragile" if not self.use_support_risk else "Auto Support Risk"
-        reg.enabled = False
-        reg.spread_mm = 1.5
-        reg.falloff_mm = 1.5
-        reg.target_thickness_mm = pg_scene.safe_mm
-        reg.thicken_threshold_mm = pg_scene.danger_mm
-        set_region_seeds(reg, seeds)
-        set_active_region_index_silent(pg_obj, len(pg_obj.regions) - 1)
-        pg_obj.has_analysis = True
+        with suppress_stack_updates():
+            reg = pg_obj.regions.add()
+            reg.name = "Auto Fragile" if not self.use_support_risk else "Auto Support Risk"
+            reg.enabled = False
+            reg.spread_mm = 1.5
+            reg.falloff_mm = 1.5
+            reg.target_thickness_mm = pg_scene.safe_mm
+            reg.thicken_threshold_mm = pg_scene.danger_mm
+            set_region_seeds(reg, seeds)
+            pg_obj.active_region_index = len(pg_obj.regions) - 1
+            pg_obj.has_analysis = True
 
         if pg_scene.heatmap_mode == "NONE":
             pg_scene.heatmap_mode = "SELECTION_MASK"
@@ -865,10 +859,11 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         pg_scene = scene.printguard
 
         entry = get_mesh_cache().get_or_build(obj, scene)
@@ -886,7 +881,7 @@ class PG_OT_auto_select_fragile(PG_AsyncModalMixin, Operator):
 
         assert entry.thickness_mm is not None and entry.support_risk is not None
         if self.use_support_risk:
-            mask = entry.support_risk >= 0.45
+            mask = entry.support_risk >= SUPPORT_RISK_THRESHOLD
         else:
             mask = entry.thickness_mm < pg_scene.danger_mm
 
@@ -903,17 +898,18 @@ class PG_OT_clear_seeds(Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
         return 0 <= pg.active_region_index < len(pg.regions)
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         pg = obj.printguard
         reg = pg.regions[pg.active_region_index]
         was_enabled = bool(reg.enabled)
@@ -936,14 +932,14 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
         return 0 <= pg.active_region_index < len(pg.regions)
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
@@ -953,6 +949,7 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         need_analysis = entry is None or entry.thickness_mm is None
         if not need_analysis and len(obj.data.vertices) < 25_000:
             return None
+        ensure_object_mode(obj)
         pg_scene = scene.printguard
         snapshot = (
             capture_analysis_snapshot(
@@ -977,6 +974,7 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
             "falloff_mm": float(reg.falloff_mm),
             "crease_stop_enabled": bool(reg.crease_stop_enabled),
             "crease_angle_deg": float(reg.crease_angle_deg),
+            "crease_width_mm": float(reg.crease_width_mm),
         }
 
     def run_async_worker(self, payload, progress_cb, cancel_event):
@@ -996,9 +994,10 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         dists = compute_geodesic_distances(
             graph,
             payload["seeds"],
-            max_radius_mm=payload["spread_mm"] + payload["falloff_mm"],
+            max_radius_mm=float(payload["spread_mm"]),
             crease_stop_enabled=payload["crease_stop_enabled"],
             crease_angle_deg=payload["crease_angle_deg"],
+            crease_width_mm=payload["crease_width_mm"],
             cancel_event=cancel_event,
         )
         progress_cb(prog_base + 0.25, "Inverting selection weights...")
@@ -1008,7 +1007,7 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         if result["analysis"] is not None:
@@ -1018,18 +1017,20 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         if not (0 <= idx < len(pg.regions)):
             return {"CANCELLED"}
         reg = pg.regions[idx]
-        set_region_seeds(reg, result["inverted"])
-        reg.spread_mm = 0.0
+        with suppress_stack_updates():
+            set_region_seeds(reg, result["inverted"])
+            reg.spread_mm = 0.0
         update_selection_preview_on_object(
             obj, scene, refresh_heatmap=True, allow_async=True, mark_pending=True
         )
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         pg = obj.printguard
         reg = pg.regions[pg.active_region_index]
         entry = get_mesh_cache().get_or_build(obj, scene)
@@ -1037,14 +1038,16 @@ class PG_OT_invert_selection(PG_AsyncModalMixin, Operator):
         dists = compute_geodesic_distances(
             entry.graph,
             seeds,
-            max_radius_mm=reg.spread_mm + reg.falloff_mm,
+            max_radius_mm=float(reg.spread_mm),
             crease_stop_enabled=reg.crease_stop_enabled,
             crease_angle_deg=reg.crease_angle_deg,
+            crease_width_mm=float(reg.crease_width_mm),
         )
         weights = compute_falloff_weights(dists, reg.spread_mm, reg.falloff_mm)
         inverted = np.flatnonzero(weights < 0.5).astype(int).tolist()
-        set_region_seeds(reg, inverted)
-        reg.spread_mm = 0.0
+        with suppress_stack_updates():
+            set_region_seeds(reg, inverted)
+            reg.spread_mm = 0.0
         update_selection_preview_on_object(obj, scene, refresh_heatmap=True, mark_pending=True)
         return {"FINISHED"}
 
@@ -1071,7 +1074,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         if obj is None:
             return False
         pg = obj.printguard
@@ -1080,6 +1083,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         return len(get_region_seeds(pg.regions[pg.active_region_index])) > 0
 
     def _build_payload(self, obj, scene) -> DeleteHighlightedPayload:
+        ensure_object_mode(obj)
         obj_key = obj.data.as_pointer()
         cancel_pending_stack_request(obj_key)
         get_job_registry().cancel_stack_job(obj_key)
@@ -1089,9 +1093,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         reg = pg.regions[reg_idx]
         pg_scene = scene.printguard
         local_to_mm, _ = get_object_local_to_mm(obj, scene)
-        world_normal_mat3 = np.array(
-            obj.matrix_world.to_3x3().inverted().transposed(), dtype=np.float32
-        )
+        world_normal_mat3 = compute_world_normal_mat3(obj)
 
         entry = get_mesh_cache().get_valid(obj, scene)
         if entry is not None:
@@ -1102,9 +1104,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
             old_ao = entry.ao_openness
             old_outward = entry.outward_hit_mask
         else:
-            verts, tris, _ = extract_blender_mesh_arrays(
-                obj, use_basis=True, use_deformed=False
-            )
+            verts, tris, _ = extract_blender_mesh_arrays(obj, use_basis=True, use_deformed=False)
             graph = None
             old_thick = None
             old_ao = None
@@ -1123,6 +1123,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
             falloff_mm=float(reg.falloff_mm),
             crease_stop_enabled=bool(reg.crease_stop_enabled),
             crease_angle_deg=float(reg.crease_angle_deg),
+            crease_width_mm=float(reg.crease_width_mm),
             cap_holes=bool(self.cap_holes),
             danger_mm=float(pg_scene.danger_mm),
             safe_mm=float(pg_scene.safe_mm),
@@ -1150,16 +1151,15 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         request_stop_threshold_pick_mode()
 
         _mark_self_geometry_update(old_key)
-        apply_mesh_arrays_to_object(
-            obj, output.delete_result.verts, output.delete_result.tris
-        )
+        apply_mesh_arrays_to_object(obj, output.delete_result.verts, output.delete_result.tris)
         get_ghost_manager().invalidate()
 
         pg = obj.printguard
         idx = int(payload.region_index)
         if 0 <= idx < len(pg.regions):
             pg.regions.remove(idx)
-            set_active_region_index_silent(pg, max(0, min(idx, len(pg.regions) - 1)))
+            with suppress_stack_updates():
+                pg.active_region_index = max(0, min(idx, len(pg.regions) - 1))
 
         old_to_new = output.delete_result.old_to_new
         for rem_reg in pg.regions:
@@ -1177,9 +1177,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         get_mesh_cache().put(obj, new_entry)
 
         pg.has_analysis = new_entry.thickness_mm is not None
-        _sync_object_analysis_stats(
-            obj, scene, new_entry.thickness_mm, new_entry.support_risk
-        )
+        _sync_object_analysis_stats(obj, scene, new_entry.thickness_mm, new_entry.support_risk)
         _mark_self_geometry_update(old_key)
         update_heatmap_overlay(
             obj,
@@ -1213,7 +1211,7 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
         )
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
@@ -1233,17 +1231,18 @@ class PG_OT_delete_highlighted(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload.obj_name) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload.obj_name) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         self._commit_delete_output(obj, scene, payload, result, allow_async=True)
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         pg = obj.printguard
         if not (0 <= pg.active_region_index < len(pg.regions)):
             return {"CANCELLED"}

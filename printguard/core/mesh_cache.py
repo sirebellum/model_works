@@ -140,11 +140,12 @@ def build_mesh_graph(
     if num_verts == 0 or num_tris == 0:
         empty_f = np.zeros((0,), dtype=np.float32)
         empty_i = np.zeros((0,), dtype=np.int32)
-        v_norms = (
-            _normalize_rows(np.ascontiguousarray(normals, dtype=np.float32))
-            if normals is not None
-            else np.zeros((num_verts, 3), dtype=np.float32)
-        )
+        if normals is not None:
+            v_norms = _normalize_rows(np.ascontiguousarray(normals, dtype=np.float32))
+        else:
+            v_norms = np.zeros((num_verts, 3), dtype=np.float32)
+            if num_verts > 0:
+                v_norms[:, 2] = 1.0
         return MeshGraph(
             verts=verts_arr,
             normals=v_norms,
@@ -165,7 +166,13 @@ def build_mesh_graph(
     v1 = verts_arr[tris_arr[:, 1]]
     v2 = verts_arr[tris_arr[:, 2]]
     face_cross = np.cross(v1 - v0, v2 - v0)
-    face_normals = _normalize_rows(face_cross)
+    face_len = np.linalg.norm(face_cross, axis=1, keepdims=True)
+    valid_face = face_len[:, 0] > 1e-12
+    face_normals = np.zeros_like(face_cross, dtype=np.float32)
+    if np.any(valid_face):
+        face_normals[valid_face] = (face_cross[valid_face] / face_len[valid_face]).astype(
+            np.float32
+        )
 
     if normals is not None:
         v_normals = _normalize_rows(np.ascontiguousarray(normals, dtype=np.float32))
@@ -232,13 +239,34 @@ def build_mesh_graph(
     open_boundary_edges = int(np.sum(edge_face_counts == 1))
     non_manifold_edges = int(np.sum(edge_face_counts > 2))
 
-    first_tri_per_group = tri_s[first_mask]
-    dots = np.sum(face_normals[tri_s] * face_normals[first_tri_per_group[group_ids]], axis=1)
-    all_angles = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0))).astype(np.float32)
-    all_angles[first_mask] = 0.0
-
     unique_dihedral = np.zeros(num_unique, dtype=np.float32)
-    np.maximum.at(unique_dihedral, group_ids, all_angles)
+    tri_valid_s = valid_face[tri_s]
+    if np.any(tri_valid_s):
+        v_groups = group_ids[tri_valid_s]
+        v_tris = tri_s[tri_valid_s]
+        v_first = np.empty(len(v_groups), dtype=bool)
+        v_first[0] = True
+        v_first[1:] = v_groups[1:] != v_groups[:-1]
+        ref_tri_per_group = np.zeros(num_unique, dtype=np.int32)
+        ref_tri_per_group[v_groups[v_first]] = v_tris[v_first]
+        dots = np.sum(face_normals[v_tris] * face_normals[ref_tri_per_group[v_groups]], axis=1)
+        v_angles = np.degrees(np.arccos(np.clip(dots, -1.0, 1.0))).astype(np.float32)
+        v_angles[v_first] = 0.0
+        np.maximum.at(unique_dihedral, v_groups, v_angles)
+
+        # For non-manifold edges with >2 valid faces, take the true max pairwise dihedral angle
+        v_counts = np.bincount(v_groups, minlength=num_unique)
+        nm_groups = np.flatnonzero(v_counts > 2)
+        if nm_groups.size > 0:
+            v_starts = np.searchsorted(v_groups, nm_groups, side="left")
+            v_ends = np.searchsorted(v_groups, nm_groups, side="right")
+            for gid, s_i, e_i in zip(
+                nm_groups.tolist(), v_starts.tolist(), v_ends.tolist(), strict=False
+            ):
+                fn = face_normals[v_tris[s_i:e_i]]
+                pair_dots = fn @ fn.T
+                max_ang = float(np.degrees(np.arccos(np.clip(np.min(pair_dots), -1.0, 1.0))))
+                unique_dihedral[gid] = np.float32(max_ang)
 
     lengths_mm = (
         np.linalg.norm(verts_arr[v_uniq] - verts_arr[u_uniq], axis=1) * np.float32(local_to_mm)
@@ -283,7 +311,7 @@ def build_mesh_graph(
 class CachedMeshEntry:
     """Cached graph, BVHTree, analysis arrays, and per-region geodesic distances."""
 
-    topology_sig: tuple[int, int, int, int, float]
+    topology_sig: tuple[Any, ...]
     graph: MeshGraph
     bvh_tree: Any
     thickness_mm: np.ndarray | None = None
@@ -306,13 +334,35 @@ class CachedMeshEntry:
     )
 
 
-def _compute_topology_sig(mesh, local_to_mm: float) -> tuple[int, int, int, int, float]:
+def _sample_basis_geom_sig(mesh) -> tuple[float, ...]:
+    """Return a fast O(1) rounded Basis coordinate sample for detecting vertex-only edits."""
+    n_verts = len(mesh.vertices)
+    if n_verts == 0:
+        return ()
+    sk = getattr(mesh, "shape_keys", None)
+    basis = sk.key_blocks.get("Basis") if sk is not None else None
+    src = basis.data if (basis is not None and len(basis.data) == n_verts) else mesh.vertices
+    step = max(1, n_verts // 16)
+    indices = list(range(0, n_verts, step))
+    if indices[-1] != n_verts - 1:
+        indices.append(n_verts - 1)
+    coords: list[float] = []
+    for idx in indices:
+        co = src[idx].co
+        coords.append(round(float(co[0]), 5))
+        coords.append(round(float(co[1]), 5))
+        coords.append(round(float(co[2]), 5))
+    return tuple(coords)
+
+
+def _compute_topology_sig(mesh, local_to_mm: float) -> tuple[Any, ...]:
     return (
         len(mesh.vertices),
         len(mesh.edges),
         len(mesh.polygons),
         len(mesh.loops),
         round(float(local_to_mm), 5),
+        _sample_basis_geom_sig(mesh),
     )
 
 
@@ -365,11 +415,27 @@ class MeshCacheManager:
         """Clear all cached entries."""
         self._entries.clear()
 
+    def prune_dead_entries(self) -> None:
+        """Remove cached entries whose Mesh datablock pointer no longer exists."""
+        if bpy is None or not self._entries:
+            return
+        meshes = getattr(bpy.data, "meshes", None)
+        if meshes is None:
+            return
+        live_ptrs = {m.as_pointer() for m in meshes}
+        dead = [k for k in self._entries if k not in live_ptrs]
+        for k in dead:
+            self._entries.pop(k, None)
+
     def invalidate(self, obj) -> None:
         """Invalidate cached data for ``obj``."""
         if obj is None or getattr(obj, "data", None) is None:
             return
         self._entries.pop(obj.data.as_pointer(), None)
+        if bpy is not None:
+            from ..viewport.overlay import get_ghost_manager
+
+            get_ghost_manager().invalidate()
 
     def get(self, obj) -> CachedMeshEntry | None:
         """Return existing cache entry without building (may be stale if topology/scale changed)."""
@@ -396,6 +462,8 @@ class MeshCacheManager:
         if obj is None or getattr(obj, "data", None) is None:
             return
         self._entries[obj.data.as_pointer()] = entry
+        if len(self._entries) > 8:
+            self.prune_dead_entries()
 
     def get_or_build(self, obj, scene) -> CachedMeshEntry:
         """Return cached mesh entry or rebuild it if missing or stale."""
@@ -423,6 +491,8 @@ class MeshCacheManager:
             last_cache_build_ms=elapsed_ms,
         )
         self._entries[key] = entry
+        if len(self._entries) > 8:
+            self.prune_dead_entries()
         return entry
 
 

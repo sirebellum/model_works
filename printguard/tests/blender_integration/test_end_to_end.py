@@ -38,9 +38,7 @@ def _create_subdivided_box_bm(
     tmp_bm = bmesh.new()
     bmesh.ops.create_cube(tmp_bm, size=1.0)
     if cuts > 0:
-        bmesh.ops.subdivide_edges(
-            tmp_bm, edges=list(tmp_bm.edges), cuts=cuts, use_grid_fill=True
-        )
+        bmesh.ops.subdivide_edges(tmp_bm, edges=list(tmp_bm.edges), cuts=cuts, use_grid_fill=True)
     sx, sy, sz = size
     cx, cy, cz = center
     for v in tmp_bm.verts:
@@ -586,7 +584,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertTrue(res_rem_torso.hit)
         self.assertEqual(set(get_region_seeds(obj.printguard.regions[0])), blade_seeds_after_new)
 
-        # REMOVE with smart_click=False also clears neighboring seeds within spread+falloff
+        # REMOVE with smart_click=False also clears neighboring seeds within spread_mm
         res_rem_spread = pick_seed_from_world_ray(
             obj,
             scene,
@@ -596,6 +594,8 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             smart_click=True,
         )
         self.assertTrue(res_rem_spread.hit)
+        with _op_override(obj):
+            obj.printguard.regions[0].spread_mm = 6.0
         res_rem_area = pick_seed_from_world_ray(
             obj,
             scene,
@@ -1426,9 +1426,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertGreater(
             float(col_unthickened[other_fin, 0]), float(col_unthickened[other_fin, 1])
         )
-        self.assertGreater(
-            float(col_thickened[other_fin, 1]), float(col_thickened[other_fin, 0])
-        )
+        self.assertGreater(float(col_thickened[other_fin, 1]), float(col_thickened[other_fin, 0]))
 
         # Also verify ADDITIVE & BACKFACE_WEIGHTED update deformed_thickness_mm and heatmap
         with _op_override(obj):
@@ -1496,9 +1494,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         with _op_override(obj):
             bpy.ops.printguard.apply_thickening()
         col_reenabled = _read_colors(obj)
-        self.assertGreater(
-            float(col_reenabled[other_fin, 1]), float(col_reenabled[other_fin, 0])
-        )
+        self.assertGreater(float(col_reenabled[other_fin, 1]), float(col_reenabled[other_fin, 0]))
 
         # 4. External shape key mute, uniform scale, and rotation keep highlight in sync
         sk = obj.data.shape_keys
@@ -1759,9 +1755,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertIsNotNone(entry_mini)
         assert entry_mini is not None
         local_to_mm, _ = get_object_local_to_mm(mini_obj, scene)
-        mat3 = np.array(
-            mini_obj.matrix_world.to_3x3().inverted().transposed(), dtype=np.float32
-        )
+        mat3 = np.array(mini_obj.matrix_world.to_3x3().inverted().transposed(), dtype=np.float32)
         bg_payload = DeleteHighlightedPayload(
             obj_name=mini_obj.name,
             region_index=1,
@@ -1801,9 +1795,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
 
         mini_co = np.array([tuple(v.co) for v in mini_obj.data.vertices], dtype=np.float32)
         # Verify exact hair group removal count matches worker result
-        self.assertEqual(
-            int(bg_job.result.delete_result.deleted_vert_count), len(groups["hair"])
-        )
+        self.assertEqual(int(bg_job.result.delete_result.deleted_vert_count), len(groups["hair"]))
         self.assertEqual(len(mini_obj.printguard.regions), 1)
         surviving_cape = mini_obj.printguard.regions[0]
         cape_seeds_after = get_region_seeds(surviving_cape)
@@ -2013,6 +2005,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
 
             # Pressing Apply applies blade edits to PrintGuard shape key
             with _op_override(obj):
+                obj.printguard.regions[0].spread_mm = 6.0
                 self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
             self.assertIsNotNone(obj.data.shape_keys)
             assert obj.data.shape_keys is not None
@@ -2023,9 +2016,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
 
             sk_co = np.empty(len(entry.graph.verts) * 3, dtype=np.float32)
             pg_sk.data.foreach_get("co", sk_co)
-            disp_blade = np.linalg.norm(
-                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
-            ) * 1000.0
+            disp_blade = np.linalg.norm(sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1) * 1000.0
             self.assertGreater(float(np.max(disp_blade[blade_idx])), 0.20)
             self.assertLess(float(np.max(disp_blade[torso_idx])), 1e-4)
 
@@ -2087,9 +2078,9 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             self.assertTrue(pg_sk.mute)
             self.assertTrue(has_deferred_edits(obj))
             pg_sk.data.foreach_get("co", sk_co)
-            disp_paused = np.linalg.norm(
-                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
-            ) * 1000.0
+            disp_paused = (
+                np.linalg.norm(sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1) * 1000.0
+            )
             self.assertLess(float(np.max(disp_paused[hair_idx])), 1e-4)
             self.assertLess(float(np.max(disp_paused[cape_idx])), 1e-4)
 
@@ -2101,9 +2092,9 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             self.assertFalse(has_deferred_edits(obj))
             self.assertFalse(pg_sk.mute)
             pg_sk.data.foreach_get("co", sk_co)
-            disp_unapplied = np.linalg.norm(
-                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
-            ) * 1000.0
+            disp_unapplied = (
+                np.linalg.norm(sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1) * 1000.0
+            )
             self.assertGreater(float(np.max(disp_unapplied[blade_idx])), 0.20)
             self.assertLess(float(np.max(disp_unapplied[hair_idx])), 1e-4)
             self.assertLess(float(np.max(disp_unapplied[cape_idx])), 1e-4)
@@ -2112,9 +2103,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             with _op_override(obj):
                 self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
             pg_sk.data.foreach_get("co", sk_co)
-            disp_after = np.linalg.norm(
-                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
-            ) * 1000.0
+            disp_after = np.linalg.norm(sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1) * 1000.0
             self.assertGreater(float(np.max(disp_after[blade_idx])), 0.20)
             self.assertGreater(float(np.max(disp_after[hair_idx])), 0.20)
             self.assertGreater(float(np.max(disp_after[cape_idx])), 0.20)
@@ -2151,9 +2140,9 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             with _op_override(obj):
                 self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
             pg_sk.data.foreach_get("co", sk_co)
-            disp_no_cape = np.linalg.norm(
-                sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1
-            ) * 1000.0
+            disp_no_cape = (
+                np.linalg.norm(sk_co.reshape((-1, 3)) - entry.graph.verts, axis=1) * 1000.0
+            )
             self.assertGreater(float(np.max(disp_no_cape[hair_idx])), 0.20)
             self.assertLess(float(np.max(disp_no_cape[cape_idx])), 1e-4)
 
@@ -2528,7 +2517,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertGreater(float(np.mean(cols_thick[caution_idx, 0])), 0.35)
         self.assertGreater(float(np.mean(cols_thick[caution_idx, 1])), 0.25)
 
-        # 1. Default flood limit = DANGER: floods < danger_mm and gates out Caution/Safe
+        # 1. Default flood limit = DANGER: floods < danger_mm; Only Thicken Below stays off
         self.assertEqual(pg_scene.smart_click_limit, "DANGER")
         res_danger = pick_seed_from_ray(
             obj,
@@ -2541,7 +2530,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertTrue(res_danger.hit)
         reg_danger = obj.printguard.regions[0]
         seeds_danger = get_region_seeds(reg_danger)
-        self.assertTrue(reg_danger.thicken_threshold_enabled)
+        self.assertFalse(reg_danger.thicken_threshold_enabled)
         self.assertAlmostEqual(reg_danger.thicken_threshold_mm, pg_scene.danger_mm, places=4)
         self.assertFalse(reg_danger.caution_taper_enabled)
         self.assertTrue(all(entry.thickness_mm[s] < pg_scene.danger_mm for s in seeds_danger))
@@ -2549,8 +2538,13 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         assert entry.last_selection_weights is not None
         w_danger = entry.last_selection_weights.copy()
         self.assertGreater(int(np.sum(w_danger[danger_idx] > 0.01)), 0)
-        self.assertEqual(int(np.sum(w_danger[caution_idx] > 0.01)), 0)
-        self.assertEqual(int(np.sum(w_danger[safe_idx] > 0.01)), 0)
+
+        # Opting into Only Thicken Below strictly gates out Caution/Safe vertices
+        with _op_override(obj):
+            reg_danger.thicken_threshold_enabled = True
+        w_danger_gated = entry.last_selection_weights.copy()
+        self.assertEqual(int(np.sum(w_danger_gated[caution_idx] > 0.01)), 0)
+        self.assertEqual(int(np.sum(w_danger_gated[safe_idx] > 0.01)), 0)
 
         # 2. Switch flood limit to SAFE: floods < safe_mm, grabs Caution & enables Caution Taper
         pg_scene.smart_click_limit = "SAFE"
@@ -2571,7 +2565,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         self.assertGreater(len(set(seeds_safe) & set(caution_idx.tolist())), 0)
         self.assertEqual(len(set(seeds_safe) & set(safe_idx.tolist())), 0)
         w_safe = entry.last_selection_weights.copy()
-        self.assertGreater(int(np.sum(w_safe > 0.01)), int(np.sum(w_danger > 0.01)))
+        self.assertGreater(int(np.sum(w_safe > 0.01)), int(np.sum(w_danger_gated > 0.01)))
         self.assertGreater(int(np.sum(w_safe[caution_idx] > 0.01)), 0)
         self.assertEqual(int(np.sum(w_safe[safe_idx] > 0.01)), 0)
 
@@ -2584,9 +2578,7 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
         ca.data.foreach_get("color", cols_sel)
         cols_sel = cols_sel.reshape((-1, 4))
         # Danger is blue/cyan (B > R), Caution is amber/gold (R > B)
-        self.assertGreater(
-            float(np.mean(cols_sel[danger_idx, 2] - cols_sel[danger_idx, 0])), 0.45
-        )
+        self.assertGreater(float(np.mean(cols_sel[danger_idx, 2] - cols_sel[danger_idx, 0])), 0.45)
         self.assertGreater(
             float(np.mean(cols_sel[caution_idx, 0] - cols_sel[caution_idx, 2])), 0.15
         )
@@ -3006,20 +2998,21 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             np.abs(base_verts[entry.graph.indices, 1]) < 0.0012
         )
 
-        # 1. Start in Below Danger smart-click mode -> Only Thicken Below defaults to danger_mm
+        # 1. Start in Below Danger smart-click mode -> Only Thicken Below stays off by default
         pg_scene.smart_click_limit = "DANGER"
         res_pick = pick_seed_from_ray(
             obj, scene, (0.0015, 0.0, 0.005), (0.0, 0.0, -1.0), mode="NEW", smart_click=True
         )
         self.assertTrue(res_pick.hit)
         reg = obj.printguard.regions[0]
-        self.assertTrue(reg.thicken_threshold_enabled)
+        self.assertFalse(reg.thicken_threshold_enabled)
         self.assertAlmostEqual(reg.thicken_threshold_mm, pg_scene.danger_mm, places=4)
 
-        # Widen spread so it spans Danger -> Caution -> Safe, then enable Caution Zone Taper
+        # Widen spread across Danger -> Caution -> Safe, opt into cap, then Caution Taper
         with _op_override(obj):
             reg.spread_mm = 10.0
             reg.falloff_mm = 2.0
+            reg.thicken_threshold_enabled = True
             reg.caution_taper_enabled = True
 
         # Enabling Caution Taper automatically clears the Danger-level cap and unlocks Caution
@@ -3123,18 +3116,14 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
                 v.co.z = 0.00035
             bmesh.ops.recalc_face_normals(m_tmp, faces=list(m_tmp.faces))
             top_right_faces = [
-                f
-                for f in m_tmp.faces
-                if f.normal.z > 0.9 and f.calc_center_median().x > 0.00405
+                f for f in m_tmp.faces if f.normal.z > 0.9 and f.calc_center_median().x > 0.00405
             ]
             for step_z in (0.001, 0.001, 0.001, 0.001):
                 ret_arm = bmesh.ops.extrude_face_region(m_tmp, geom=top_right_faces)
                 arm_v = [g for g in ret_arm["geom"] if isinstance(g, bmesh.types.BMVert)]
                 for v in arm_v:
                     v.co.z += step_z
-                top_right_faces = [
-                    g for g in ret_arm["geom"] if isinstance(g, bmesh.types.BMFace)
-                ]
+                top_right_faces = [g for g in ret_arm["geom"] if isinstance(g, bmesh.types.BMFace)]
             bmesh.ops.recalc_face_normals(m_tmp, faces=list(m_tmp.faces))
             tmp_mesh = bpy.data.meshes.new("_TmpBracket")
             m_tmp.to_mesh(tmp_mesh)
@@ -3222,12 +3211,8 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             reg_m.spread_mm = 6.0
             reg_m.falloff_mm = 2.0
         w_large = entry.last_selection_weights.copy()
-        self.assertGreater(
-            int(np.sum(w_large[b1_mask] > 0.1)), int(np.sum(w_small[b1_mask] > 0.1))
-        )
-        self.assertGreater(
-            int(np.sum(w_large[b2_mask] > 0.1)), int(np.sum(w_small[b2_mask] > 0.1))
-        )
+        self.assertGreater(int(np.sum(w_large[b1_mask] > 0.1)), int(np.sum(w_small[b1_mask] > 0.1)))
+        self.assertGreater(int(np.sum(w_large[b2_mask] > 0.1)), int(np.sum(w_small[b2_mask] > 0.1)))
 
         # 5. Duplicate copies history; Clear Seeds wipes both seeds and history
         with _op_override(obj):
@@ -3239,6 +3224,374 @@ class TestPrintGuardBlenderCLI(unittest.TestCase):
             bpy.ops.printguard.clear_seeds()
         self.assertEqual(len(get_region_seeds(dup_reg)), 0)
         self.assertEqual(len(get_region_selection_history(dup_reg)), 0)
+
+    def test_24_selection_preview_populates_diagnostics_before_apply(self) -> None:
+        """Selection-only preview updates populate selection diagnostics before Apply."""
+        from printguard.core.diagnostics import get_diagnostics_manager
+        from printguard.core.picking import pick_seed_from_ray
+
+        obj, _ = build_synthetic_miniature("DiagSelectionPreviewMini")
+        scene = bpy.context.scene
+        scene.printguard.printer_preset = "RESIN_SLA"
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        res = pick_seed_from_ray(
+            obj,
+            scene,
+            (0.0, -0.01, 0.008),
+            (0.0, 1.0, 0.0),
+            mode="NEW",
+            smart_click=True,
+            refresh_heatmap=True,
+            emit_debug=False,
+        )
+        self.assertTrue(res.hit)
+
+        reg = obj.printguard.regions[0]
+        self.assertFalse(reg.enabled)
+        with _op_override(obj):
+            reg.spread_mm = 4.0
+            reg.falloff_mm = 1.5
+            reg.crease_stop_enabled = True
+            reg.crease_angle_deg = 55.0
+
+        dm = get_diagnostics_manager()
+        obj_key = obj.data.as_pointer()
+        stack_rep = dm.get_store(obj_key).stack
+        self.assertIsNotNone(stack_rep)
+        assert stack_rep is not None
+        self.assertEqual(len(stack_rep.region_reports), 1)
+        self.assertIsNotNone(stack_rep.region_reports[0].selection)
+        sel_txt = dm.get_formatted_report(obj_key, "selection")
+        self.assertIn("Selection & Geodesic", sel_txt)
+        self.assertNotIn("NaN", sel_txt)
+        self.assertNotIn("Inf", sel_txt)
+
+    def test_25_reflected_rotated_export_and_non_uniform_volume(self) -> None:
+        """Audit exact non-uniform volume and export reflected/rotated STL & 3MF cleanly."""
+        from mathutils import Euler
+        from printguard.core.finalize import audit_manifold, export_for_print
+
+        bpy.ops.mesh.primitive_cube_add(size=0.01)  # 10 mm cube
+        obj = bpy.context.active_object
+        obj.name = "ReflectedScaledCube"
+        # Non-uniform + negative scale: 10*|-2| * 10*3 * 10*0.5 = 20 * 30 * 5 = 3000 mm^3
+        obj.scale = (-2.0, 3.0, 0.5)
+        obj.rotation_euler = Euler((0.4, 0.3, 0.2), "XYZ")
+        bpy.context.view_layer.update()
+
+        scene = bpy.context.scene
+        rep = audit_manifold(obj, scene)
+        self.assertTrue(rep.is_watertight)
+        self.assertAlmostEqual(rep.volume_mm3, 3000.0, delta=2.0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stl_path = export_for_print(
+                obj, scene, os.path.join(tmpdir, "reflected.stl"), file_format="STL"
+            )
+            mf_path = export_for_print(
+                obj, scene, os.path.join(tmpdir, "reflected.3mf"), file_format="3MF"
+            )
+            self.assertTrue(os.path.isfile(stl_path))
+            self.assertTrue(os.path.isfile(mf_path))
+
+            # Check 3MF exported triangles have positive outward signed volume & exact bounds
+            with zipfile.ZipFile(mf_path, "r") as zf:
+                root = ET.fromstring(zf.read("3D/3dmodel.model"))
+            ns = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+            v_arr = np.array(
+                [
+                    [float(v.attrib["x"]), float(v.attrib["y"]), float(v.attrib["z"])]
+                    for v in root.findall(f".//{ns}vertex")
+                ],
+                dtype=np.float64,
+            )
+            t_arr = np.array(
+                [
+                    [int(t.attrib["v1"]), int(t.attrib["v2"]), int(t.attrib["v3"])]
+                    for t in root.findall(f".//{ns}triangle")
+                ],
+                dtype=np.int32,
+            )
+            v0, v1, v2 = v_arr[t_arr[:, 0]], v_arr[t_arr[:, 1]], v_arr[t_arr[:, 2]]
+            signed_vol = float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2))) / 6.0)
+            self.assertAlmostEqual(signed_vol, 3000.0, delta=2.0)
+
+            # Re-import STL with global_scale=0.001 (mm -> meters) and confirm positive volume
+            bpy.ops.wm.stl_import(filepath=stl_path, global_scale=0.001)
+            re_obj = bpy.context.active_object
+            re_rep = audit_manifold(re_obj, scene)
+            self.assertTrue(re_rep.is_watertight)
+            self.assertFalse(re_rep.inverted_normals)
+            self.assertAlmostEqual(re_rep.volume_mm3, 3000.0, delta=2.0)
+
+    def test_26_lifecycle_in_place_cache_invalidation_and_edit_mode_safety(self) -> None:
+        """Repeated register/unregister, in-place vertex cache invalidation, and Edit Mode ops."""
+        from printguard.core.diagnostics import get_diagnostics_manager
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import _on_depsgraph_update_post, _on_load_pre
+        from printguard.viewport.overlay import get_ghost_manager
+
+        # 1. Repeated register/unregister leaves exact single handlers & clears state
+        pg = self._printguard
+        pg.unregister()
+        self.assertNotIn(_on_depsgraph_update_post, bpy.app.handlers.depsgraph_update_post)
+        self.assertNotIn(_on_load_pre, bpy.app.handlers.load_pre)
+        pg.register()
+        pg.unregister()
+        pg.register()
+        dep_count = sum(
+            1 for h in bpy.app.handlers.depsgraph_update_post if h is _on_depsgraph_update_post
+        )
+        load_count = sum(1 for h in bpy.app.handlers.load_pre if h is _on_load_pre)
+        self.assertEqual(dep_count, 1)
+        self.assertEqual(load_count, 1)
+
+        # 2. In-place vertex move (same vert/edge/poly count) invalidates cache & ghost buffers
+        obj, _ = build_synthetic_miniature("InPlaceEditMini")
+        scene = bpy.context.scene
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+        self.assertIsNotNone(get_mesh_cache().get_valid(obj, scene))
+        ghost = get_ghost_manager()
+        buf_before, _ = ghost.prepare_buffers(obj)
+        b_copy = buf_before.copy()
+
+        # Move a sampled vertex in-place without changing topology counts
+        obj.data.vertices[0].co.z += 0.005
+        obj.data.update()
+        self.assertIsNone(get_mesh_cache().get_valid(obj, scene))
+        buf_after, _ = ghost.prepare_buffers(obj)
+        self.assertGreater(float(np.max(np.abs(buf_after - b_copy))), 1e-4)
+
+        # 3. Edit-mode safety across mutating operators
+        with _op_override(obj):
+            bpy.ops.object.mode_set(mode="EDIT")
+            self.assertEqual(obj.mode, "EDIT")
+            self.assertEqual(bpy.ops.printguard.analyze_fragility(), {"FINISHED"})
+            self.assertEqual(obj.mode, "OBJECT")
+
+        pick_res = pick_seed_from_ray(
+            obj, scene, (0.0, -0.01, 0.008), (0.0, 1.0, 0.0), mode="NEW", smart_click=True
+        )
+        self.assertTrue(pick_res.hit)
+        obj.scale = (1.0, 1.0, 1.1)
+
+        with _op_override(obj):
+            bpy.ops.object.mode_set(mode="EDIT")
+            self.assertEqual(bpy.ops.printguard.normalize_scale(), {"FINISHED"})
+            self.assertEqual(obj.mode, "OBJECT")
+            bpy.ops.object.mode_set(mode="EDIT")
+            self.assertEqual(bpy.ops.printguard.apply_thickening(), {"FINISHED"})
+            self.assertEqual(obj.mode, "OBJECT")
+            bpy.ops.object.mode_set(mode="EDIT")
+            self.assertEqual(bpy.ops.printguard.delete_highlighted(), {"FINISHED"})
+            self.assertEqual(obj.mode, "OBJECT")
+            bpy.ops.object.mode_set(mode="EDIT")
+            self.assertEqual(bpy.ops.printguard.reset_mesh(), {"FINISHED"})
+            self.assertEqual(obj.mode, "OBJECT")
+
+        # 4. _on_load_pre cleanly clears caches & diagnostics
+        _on_load_pre(None)
+        self.assertIsNone(get_mesh_cache().get(obj))
+        self.assertIn(
+            "No PrintGuard analysis or region evaluation recorded yet.",
+            get_diagnostics_manager().get_formatted_report(obj.data.as_pointer(), "scale"),
+        )
+
+    def test_27_duplicate_callback_hygiene_and_non_uniform_panel_warning(self) -> None:
+        """Duplicate preserves threshold quietly; Setup panel warns on non-uniform scale."""
+        from printguard.core.picking import pick_seed_from_ray
+        from printguard.state.properties import is_threshold_pick_mode_active
+        from printguard.ui.panels import PG_PT_setup_analysis
+
+        obj, _ = build_synthetic_miniature("DupHygieneMini")
+        scene = bpy.context.scene
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+
+        res = pick_seed_from_ray(
+            obj, scene, (0.0, -0.01, 0.008), (0.0, 1.0, 0.0), mode="NEW", smart_click=True
+        )
+        self.assertTrue(res.hit)
+        reg = obj.printguard.regions[0]
+        with _op_override(obj):
+            reg.thicken_threshold_enabled = True
+            reg.thicken_threshold_mm = 0.90
+            reg.caution_taper_enabled = True
+        self.assertTrue(reg.thicken_threshold_enabled)
+
+        with _op_override(obj):
+            self.assertEqual(bpy.ops.printguard.region_duplicate(), {"FINISHED"})
+        self.assertFalse(is_threshold_pick_mode_active())
+        self.assertEqual(len(obj.printguard.regions), 2)
+        dup = obj.printguard.regions[1]
+        self.assertTrue(dup.thicken_threshold_enabled)
+        self.assertAlmostEqual(dup.thicken_threshold_mm, 0.90, places=2)
+        self.assertTrue(dup.caution_taper_enabled)
+        self.assertFalse(dup.enabled)
+
+        # Panel non-uniform scale warning check
+        class _LblRecorder:
+            def __init__(self):
+                self.labels: list[str] = []
+                self.alert = False
+
+            def box(self):
+                return self
+
+            def row(self, **_kw):
+                return self
+
+            def column(self, **_kw):
+                return self
+
+            def prop(self, *_a, **_kw):
+                return None
+
+            def operator(self, *_a, **_kw):
+                return type("_Op", (), {})()
+
+            def label(self, text="", **_kw):
+                self.labels.append(str(text))
+
+        def _draw_setup_labels() -> list[str]:
+            rec = _LblRecorder()
+            inst = type("_PanelStub", (), {"layout": rec})()
+            ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+            PG_PT_setup_analysis.draw(inst, ctx)
+            return rec.labels
+
+        obj.scale = (1.0, 1.0, 1.0)
+        bpy.context.view_layer.update()
+        self.assertFalse(any("Non-uniform scale" in s for s in _draw_setup_labels()))
+
+        obj.scale = (1.0, 2.0, 1.0)
+        bpy.context.view_layer.update()
+        self.assertTrue(any("Non-uniform scale" in s for s in _draw_setup_labels()))
+
+    def test_28_crease_gradual_cutoff_slider_and_ui(self) -> None:
+        """Gradual Cutoff slider keeps rounded cylinder, cuts sheet, and updates live UI/cache."""
+        import math
+
+        from printguard.core.mesh_cache import get_mesh_cache
+        from printguard.state.properties import set_region_seeds
+        from printguard.ui.panels import PG_PT_active_region
+
+        # Build a 20-sided rounded cylinder (R=1.5 mm) meeting a perpendicular flat sheet at z=0
+        n_theta, n_z, n_r = 20, 7, 5
+        r_cyl = 1.5
+        verts: list[tuple[float, float, float]] = []
+        for iz in range(n_z):
+            z = 6.0 * (1.0 - iz / (n_z - 1))
+            for it in range(n_theta):
+                th = 2.0 * math.pi * it / n_theta
+                verts.append(
+                    (r_cyl * math.cos(th) * 0.001, r_cyl * math.sin(th) * 0.001, z * 0.001)
+                )
+        for ir in range(1, n_r):
+            rr = r_cyl + float(ir)
+            for it in range(n_theta):
+                th = 2.0 * math.pi * it / n_theta
+                verts.append((rr * math.cos(th) * 0.001, rr * math.sin(th) * 0.001, 0.0))
+        faces = []
+        for ir in range(n_z + n_r - 2):
+            for it in range(n_theta):
+                it2 = (it + 1) % n_theta
+                a = ir * n_theta + it
+                b = ir * n_theta + it2
+                c = (ir + 1) * n_theta + it
+                d = (ir + 1) * n_theta + it2
+                faces.append((a, c, d, b))
+
+        mesh = bpy.data.meshes.new("CylSheetMesh")
+        mesh.from_pydata(verts, [], faces)
+        mesh.update()
+        obj = bpy.data.objects.new("CylSheetObj", mesh)
+        bpy.context.collection.objects.link(obj)
+        scene = bpy.context.scene
+
+        with _op_override(obj):
+            bpy.ops.printguard.analyze_fragility()
+            bpy.ops.printguard.region_add()
+
+        entry = get_mesh_cache().get_valid(obj, scene)
+        assert entry is not None
+        verts_mm = entry.graph.verts * 1000.0
+        cyl_mask = verts_mm[:, 2] > 0.1
+        sheet_mask = np.hypot(verts_mm[:, 0], verts_mm[:, 1]) > r_cyl + 0.1
+
+        reg = obj.printguard.regions[0]
+        set_region_seeds(reg, [2 * n_theta])
+        with _op_override(obj):
+            reg.spread_mm = 20.0
+            reg.falloff_mm = 0.0
+            reg.crease_stop_enabled = True
+            reg.crease_angle_deg = 55.0
+            reg.crease_width_mm = 0.35
+
+        assert entry.last_selection_weights is not None
+        w_default = entry.last_selection_weights.copy()
+        self.assertEqual(int(np.sum(w_default[cyl_mask] > 0.5)), int(np.sum(cyl_mask)))
+        self.assertEqual(int(np.sum(w_default[sheet_mask] > 0.01)), 0)
+
+        # Raising crease_width_mm to 2.5 live-invalidates cache and cuts into the R=1.5 mm curve
+        with _op_override(obj):
+            reg.crease_width_mm = 2.5
+        w_tight = entry.last_selection_weights.copy()
+        self.assertLess(int(np.sum(w_tight[cyl_mask] > 0.5)), int(np.sum(cyl_mask)))
+        self.assertEqual(int(np.sum(w_tight[sheet_mask] > 0.01)), 0)
+
+        # Duplicate preserves crease_width_mm
+        with _op_override(obj):
+            self.assertEqual(bpy.ops.printguard.region_duplicate(), {"FINISHED"})
+        dup = obj.printguard.regions[1]
+        self.assertAlmostEqual(dup.crease_width_mm, 2.5, places=3)
+
+        # UI panel draws crease_width_mm iff crease_stop_enabled is True
+        class _PropRecorder:
+            def __init__(self, props=None):
+                self.props = props if props is not None else []
+                self.enabled = True
+                self.alert = False
+                self.scale_x = 1.0
+                self.scale_y = 1.0
+
+            def box(self):
+                return _PropRecorder(self.props)
+
+            def row(self, **_kw):
+                return _PropRecorder(self.props)
+
+            def column(self, **_kw):
+                return _PropRecorder(self.props)
+
+            def label(self, **_kw):
+                return None
+
+            def operator(self, *_a, **_kw):
+                return type("_Op", (), {})()
+
+            def prop(self, _data, attr, **_kw):
+                self.props.append(str(attr))
+
+        def _drawn_props() -> list[str]:
+            rec = _PropRecorder()
+            inst = type("_PanelStub", (), {"layout": rec})()
+            ctx = type("_CtxStub", (), {"scene": scene, "active_object": obj})()
+            PG_PT_active_region.draw(inst, ctx)
+            return rec.props
+
+        with _op_override(obj):
+            dup.crease_stop_enabled = True
+        self.assertIn("crease_width_mm", _drawn_props())
+
+        with _op_override(obj):
+            dup.crease_stop_enabled = False
+        self.assertNotIn("crease_width_mm", _drawn_props())
 
 
 def run_all_integration_tests(verbosity: int = 2) -> bool:

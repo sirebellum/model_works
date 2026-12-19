@@ -24,14 +24,8 @@ from ..state.properties import (
     get_region_seeds,
     update_selection_preview_on_object,
 )
+from ._common import active_mesh_object, ensure_object_mode
 from .async_modal import PG_AsyncModalMixin
-
-
-def _active_mesh_object(context):
-    obj = getattr(context, "active_object", None) or getattr(context, "object", None)
-    if obj is None or obj.type != "MESH" or getattr(obj, "data", None) is None:
-        return None
-    return obj
 
 
 def _emit_analysis_debug_if_enabled(obj, scene) -> None:
@@ -65,14 +59,15 @@ class PG_OT_analyze_fragility(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
+        ensure_object_mode(obj)
         pg_scene = scene.printguard
         snapshot = capture_analysis_snapshot(
             obj,
@@ -95,7 +90,7 @@ class PG_OT_analyze_fragility(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result: AnalysisResult):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         return self._finalize_analysis(obj, scene, result)
@@ -130,10 +125,11 @@ class PG_OT_analyze_fragility(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         pg_scene = scene.printguard
 
         get_mesh_cache().invalidate(obj)
@@ -184,16 +180,17 @@ class PG_OT_normalize_scale(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        return _active_mesh_object(context) is not None
+        return active_mesh_object(context) is not None
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
         has_seeds = any(bool(get_region_seeds(r)) for r in obj.printguard.regions)
         if not has_seeds:
             return None
+        ensure_object_mode(obj)
         changed = apply_object_scale(obj)
         if not changed:
             return {"obj_name": obj.name, "changed": False, "snapshot": None}
@@ -222,7 +219,7 @@ class PG_OT_normalize_scale(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         if result is not None:
@@ -247,10 +244,11 @@ class PG_OT_normalize_scale(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         changed = apply_object_scale(obj)
         has_seeds = any(bool(get_region_seeds(r)) for r in obj.printguard.regions)
         if changed:
@@ -289,11 +287,11 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
 
     @classmethod
     def poll(cls, context) -> bool:
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         return obj is not None and len(obj.data.vertices) > 0
 
     def prepare_async_payload(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return None
@@ -302,6 +300,7 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
             # Fast pure-scale path: let execute() finish synchronously in milliseconds
             return None
 
+        ensure_object_mode(obj)
         target_mm = float(scene.printguard.target_height_mm)
         new_h = scale_object_to_height_mm(obj, scene, target_mm)
         get_mesh_cache().invalidate(obj)
@@ -327,7 +326,7 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
 
     def finish_async(self, context, payload, result: AnalysisResult):
         scene = getattr(context, "scene", None)
-        obj = bpy.data.objects.get(payload["obj_name"]) or _active_mesh_object(context)
+        obj = bpy.data.objects.get(payload["obj_name"]) or active_mesh_object(context)
         if obj is None or obj.type != "MESH" or scene is None:
             return {"CANCELLED"}
         commit_analysis_result(obj, scene, result)
@@ -339,10 +338,11 @@ class PG_OT_set_target_height(PG_AsyncModalMixin, Operator):
         return {"FINISHED"}
 
     def execute(self, context):
-        obj = _active_mesh_object(context)
+        obj = active_mesh_object(context)
         scene = getattr(context, "scene", None)
         if obj is None or scene is None:
             return {"CANCELLED"}
+        ensure_object_mode(obj)
         target_mm = float(scene.printguard.target_height_mm)
         new_h = scale_object_to_height_mm(obj, scene, target_mm)
         get_mesh_cache().invalidate(obj)

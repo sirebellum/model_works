@@ -10,13 +10,15 @@ from typing import Any
 
 import numpy as np
 
-from .async_jobs import JobCancelled, ProgressCallback
+from .async_jobs import JobCancelled, ProgressCallback, yield_to_main_thread
 from .diagnostics import (
     SelectionGeodesicReport,
     StackSummaryReport,
     ThickeningModeReport,
 )
 from .geodesic import (
+    CREASE_BEVEL_WINDOW_MM,
+    _step_crease_ref_normal,
     build_selection_geodesic_report,
     compute_falloff_weights,
     compute_geodesic_distances,
@@ -56,6 +58,7 @@ class RegionParams:
     falloff_mm: float = 1.5
     crease_stop_enabled: bool = False
     crease_angle_deg: float = 55.0
+    crease_width_mm: float = CREASE_BEVEL_WINDOW_MM
     thickness_mode: str = "MIN_FLOOR"
     target_thickness_mm: float = 1.2
     delta_thickness_mm: float = 0.4
@@ -192,12 +195,7 @@ def compute_smoothed_normals_active(
     """Smooth vertex normals restricted to edges touching ``active_mask``."""
     normals = graph.normals.astype(np.float32, copy=True)
     n_verts = normals.shape[0]
-    if (
-        n_verts == 0
-        or iterations <= 0
-        or graph.edge_src.shape[0] == 0
-        or not np.any(active_mask)
-    ):
+    if n_verts == 0 or iterations <= 0 or graph.edge_src.shape[0] == 0 or not np.any(active_mask):
         return normals
 
     e_mask = active_mask[graph.edge_src] | active_mask[graph.indices]
@@ -223,6 +221,46 @@ def compute_smoothed_normals_active(
     return normals
 
 
+def _compute_bilateral_smoothed_normals_active(
+    graph: MeshGraph,
+    active_mask: np.ndarray,
+    iterations: int = 4,
+    edge_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Smooth active vertex normals weighted by normal similarity to avoid rim tilting."""
+    normals = graph.normals.astype(np.float32, copy=True)
+    n_verts = normals.shape[0]
+    if n_verts == 0 or iterations <= 0 or graph.edge_src.shape[0] == 0 or not np.any(active_mask):
+        return normals
+
+    e_mask = active_mask[graph.edge_src] | active_mask[graph.indices]
+    if edge_mask is not None:
+        e_mask = e_mask & edge_mask
+    if not np.any(e_mask):
+        return normals
+    src = graph.edge_src[e_mask]
+    dst = graph.indices[e_mask]
+    e_w = (np.clip(np.sum(graph.normals[src] * graph.normals[dst], axis=1), 0.0, 1.0) ** 2).astype(
+        np.float32
+    )
+    w_sum = np.bincount(src, weights=e_w, minlength=n_verts).astype(np.float32)
+    has = (w_sum > 1e-6) & active_mask
+    if not np.any(has):
+        return normals
+    safe_w = np.maximum(w_sum, 1e-6)[:, None]
+
+    for _ in range(int(iterations)):
+        nbr_sum = np.empty_like(normals)
+        for c in range(3):
+            nbr_sum[:, c] = np.bincount(src, weights=e_w * normals[dst, c], minlength=n_verts)
+        blended = np.where(has[:, None], 0.5 * normals + 0.5 * (nbr_sum / safe_w), normals)
+        norms = np.linalg.norm(blended, axis=1, keepdims=True)
+        valid = (norms[:, 0] > 1e-12) & has
+        normals[valid] = (blended[valid] / norms[valid]).astype(np.float32)
+
+    return normals
+
+
 def compute_displacement_slope_envelope(
     graph: MeshGraph,
     raw_disp_mm: np.ndarray,
@@ -230,6 +268,7 @@ def compute_displacement_slope_envelope(
     max_slope: float = DEFAULT_MAX_THICKEN_SLOPE,
     crease_stop_enabled: bool = False,
     crease_angle_deg: float = 55.0,
+    crease_width_mm: float = CREASE_BEVEL_WINDOW_MM,
     allow_mask: np.ndarray | None = None,
     cancel_event: threading.Event | None = None,
 ) -> np.ndarray:
@@ -263,30 +302,91 @@ def compute_displacement_slope_envelope(
     heapq.heapify(heap)
 
     indptr = graph.indptr
+    verts = graph.verts
+    local_to_mm = float(graph.local_to_mm)
     edge_dih = graph.edge_dihedral_deg
+    normals = graph.normals
     crease_lim = float(crease_angle_deg)
+    eff_width_mm = max(float(crease_width_mm), 0.0)
+    use_gradual = eff_width_mm > 1e-6
+    is_crease = graph.vertex_max_dihedral_deg >= crease_lim
+    cos_thresh = float(np.cos(np.deg2rad(crease_lim)))
+    ref_normals = normals.copy() if crease_stop_enabled else None
     pops = 0
+    last_yield = time.perf_counter()
 
     while heap:
         pops += 1
-        if cancel_event is not None and (pops & 4095) == 0:
-            if cancel_event.is_set():
+        if (pops & 2047) == 0:
+            if cancel_event is not None and cancel_event.is_set():
                 raise JobCancelled("Slope envelope propagation cancelled")
+            last_yield = yield_to_main_thread(last_yield)
         neg_d, u = heapq.heappop(heap)
         du = -neg_d
         if du < float(env[u]) - 1e-6:
             continue
+        if crease_stop_enabled:
+            assert ref_normals is not None
+            u_is_crease = bool(is_crease[u])
+            rx = float(ref_normals[u, 0])
+            ry = float(ref_normals[u, 1])
+            rz = float(ref_normals[u, 2])
+            ux = float(verts[u, 0])
+            uy = float(verts[u, 1])
+            uz = float(verts[u, 2])
+        else:
+            u_is_crease = False
+            rx = ry = rz = 0.0
+            ux = uy = uz = 0.0
         start = int(indptr[u])
         end = int(indptr[u + 1])
         for ei in range(start, end):
-            if crease_stop_enabled and float(edge_dih[ei]) >= crease_lim:
-                continue
             v = int(dst[ei])
             if allow_mask is not None and not bool(allow_mask[v]):
                 continue
-            cand = du - slope * float(elen[ei])
+            if crease_stop_enabled:
+                e_dih = float(edge_dih[ei])
+                if e_dih >= crease_lim:
+                    continue
+                v_cr = bool(is_crease[v])
+                vnx = float(normals[v, 0])
+                vny = float(normals[v, 1])
+                vnz = float(normals[v, 2])
+                if (u_is_crease or (use_gradual and not v_cr)) and (
+                    rx * vnx + ry * vny + rz * vnz
+                ) <= cos_thresh:
+                    continue
+            else:
+                v_cr = False
+                vnx = vny = vnz = 0.0
+            edge_len = float(elen[ei])
+            cand = du - slope * edge_len
             if cand > float(env[v]) + 1e-5:
                 env[v] = cand
+                if crease_stop_enabled:
+                    assert ref_normals is not None
+                    ref_normals[v, 0], ref_normals[v, 1], ref_normals[v, 2] = (
+                        _step_crease_ref_normal(
+                            rx,
+                            ry,
+                            rz,
+                            vnx,
+                            vny,
+                            vnz,
+                            edge_len,
+                            ux=ux,
+                            uy=uy,
+                            uz=uz,
+                            vx=float(verts[v, 0]),
+                            vy=float(verts[v, 1]),
+                            vz=float(verts[v, 2]),
+                            local_to_mm=local_to_mm,
+                            u_unguarded_seed=False,
+                            u_is_crease=u_is_crease,
+                            v_is_crease=v_cr,
+                            crease_width_mm=eff_width_mm,
+                        )
+                    )
                 heapq.heappush(heap, (-cand, v))
 
     return env
@@ -303,6 +403,7 @@ def _smooth_scalar_active(
     crease_angle_deg: float = 55.0,
     vertex_weights: np.ndarray | None = None,
     edge_mask: np.ndarray | None = None,
+    edge_weights: np.ndarray | None = None,
     min_field: np.ndarray | None = None,
 ) -> np.ndarray:
     """Smooth a scalar per-vertex field locally across edges touching ``active_mask``."""
@@ -319,11 +420,18 @@ def _smooth_scalar_active(
         return out
     src = graph.edge_src[e_mask]
     dst = graph.indices[e_mask]
-    deg = np.bincount(src, minlength=n_verts).astype(np.float32)
-    has = (deg > 0) & active_mask
+    if edge_weights is not None:
+        ew = np.maximum(np.asarray(edge_weights, dtype=np.float32)[e_mask], 0.0)
+        deg = np.bincount(src, weights=ew, minlength=n_verts).astype(np.float32)
+        has = (deg > 1e-6) & active_mask
+        safe_deg = np.maximum(deg, 1e-6)
+    else:
+        ew = None
+        deg = np.bincount(src, minlength=n_verts).astype(np.float32)
+        has = (deg > 0) & active_mask
+        safe_deg = np.maximum(deg, 1.0)
     if not np.any(has):
         return out
-    safe_deg = np.maximum(deg, 1.0)
     a = float(np.clip(alpha, 0.0, 1.0))
     if vertex_weights is not None:
         vw = np.clip(np.asarray(vertex_weights, dtype=np.float32), 0.0, 1.0)
@@ -331,7 +439,8 @@ def _smooth_scalar_active(
     else:
         step_a = None
     for _ in range(int(iterations)):
-        nbr = np.bincount(src, weights=out[dst], minlength=n_verts).astype(np.float32)
+        w_vals = (ew * out[dst]) if ew is not None else out[dst]
+        nbr = np.bincount(src, weights=w_vals, minlength=n_verts).astype(np.float32)
         mean_v = nbr / safe_deg
         if step_a is not None:
             out = ((1.0 - step_a) * out + step_a * mean_v).astype(np.float32)
@@ -342,24 +451,100 @@ def _smooth_scalar_active(
     return out
 
 
-def count_flipped_faces(graph: MeshGraph, deformed_verts: np.ndarray) -> int:
-    """Count triangles whose face normal flipped (> 90 deg) relative to baseline."""
+def _relax_backface_rim_displacement(
+    graph: MeshGraph,
+    disp_local: np.ndarray,
+    sel_mask: np.ndarray,
+    scores: np.ndarray,
+    *,
+    allow_mask: np.ndarray | None = None,
+    crease_stop_enabled: bool = False,
+    crease_angle_deg: float = 55.0,
+) -> np.ndarray:
+    """Relax displacement vectors across cloth rims while keeping front detail anchored."""
+    n_verts = disp_local.shape[0]
+    if n_verts == 0 or graph.edge_src.shape[0] == 0 or not np.any(sel_mask):
+        return disp_local
+
+    e_mask = sel_mask[graph.edge_src] & sel_mask[graph.indices]
+    if allow_mask is not None:
+        e_mask = e_mask & allow_mask[graph.edge_src] & allow_mask[graph.indices]
+    if crease_stop_enabled:
+        e_mask = e_mask & (graph.edge_dihedral_deg < float(crease_angle_deg))
+    if not np.any(e_mask):
+        return disp_local
+
+    med_edge = float(np.median(graph.edge_lengths_mm[e_mask]))
+    if med_edge >= 0.55:
+        return disp_local
+    vec_iters = int(np.clip(round(0.70 / max(med_edge, 0.03)), 0, 28))
+    if vec_iters == 0:
+        return disp_local
+
+    is_rim = sel_mask & (
+        (graph.vertex_max_dihedral_deg >= 12.0) | ((scores > 0.22) & (scores < 0.80))
+    )
+    if not np.any(is_rim):
+        return disp_local
+
+    rim_band = _smooth_scalar_active(
+        graph,
+        is_rim.astype(np.float32),
+        sel_mask,
+        iterations=min(8, max(2, vec_iters // 3)),
+        alpha=0.5,
+        crease_stop_enabled=crease_stop_enabled,
+        crease_angle_deg=crease_angle_deg,
+    )
+    front_protect = np.clip((scores - 0.12) / 0.25, 0.0, 1.0)
+    relax_w = np.where(
+        sel_mask,
+        np.clip(rim_band * 3.0, 0.0, 1.0) * (0.20 + 0.80 * front_protect),
+        np.float32(0.0),
+    ).astype(np.float32)
+    if allow_mask is not None:
+        relax_w = np.where(allow_mask, relax_w, np.float32(0.0)).astype(np.float32)
+
+    src = graph.edge_src[e_mask]
+    dst = graph.indices[e_mask]
+    inv_w = (1.0 / np.maximum(graph.edge_lengths_mm[e_mask], 0.015)).astype(np.float32)
+    w_deg = np.bincount(src, weights=inv_w, minlength=n_verts).astype(np.float32)
+    has_r = (w_deg > 1e-6) & (relax_w > 1e-3)
+    if not np.any(has_r):
+        return disp_local
+    safe_w = np.maximum(w_deg, 1e-6)[:, None]
+
+    cur_vec = disp_local.astype(np.float32, copy=True)
+    for _ in range(vec_iters):
+        vs = np.empty_like(cur_vec)
+        for c in range(3):
+            vs[:, c] = np.bincount(src, weights=inv_w * cur_vec[dst, c], minlength=n_verts)
+        mean_v = vs / safe_w
+        step = 0.5 * relax_w[:, None] * (mean_v - cur_vec)
+        step[~has_r] = 0.0
+        cur_vec = cur_vec + step
+    return cur_vec
+
+
+def _find_flipped_triangles(graph: MeshGraph, deformed_verts: np.ndarray) -> np.ndarray:
+    """Return indices of triangles whose face normal flipped (> 90 deg) relative to baseline."""
     n_tris = graph.tris.shape[0]
     if n_tris == 0 or graph.verts.shape[0] == 0:
-        return 0
+        return np.zeros((0,), dtype=np.int32)
 
     moved = np.any(np.abs(deformed_verts - graph.verts) > 1e-7, axis=1)
     if not np.any(moved):
-        return 0
+        return np.zeros((0,), dtype=np.int32)
 
     tris = graph.tris
     tri_mask = moved[tris[:, 0]] | moved[tris[:, 1]] | moved[tris[:, 2]]
     if not np.any(tri_mask):
-        return 0
+        return np.zeros((0,), dtype=np.int32)
 
-    sub_tris = tris[tri_mask]
+    sub_idx = np.flatnonzero(tri_mask)
+    sub_tris = tris[sub_idx]
     if graph.face_normals is not None and graph.face_normals.shape[0] == n_tris:
-        base_n = graph.face_normals[tri_mask]
+        base_n = graph.face_normals[sub_idx]
     else:
         b0 = graph.verts[sub_tris[:, 0]]
         b1 = graph.verts[sub_tris[:, 1]]
@@ -372,9 +557,16 @@ def count_flipped_faces(graph: MeshGraph, deformed_verts: np.ndarray) -> int:
     d1 = deformed_verts[sub_tris[:, 1]]
     d2 = deformed_verts[sub_tris[:, 2]]
     new_cross = np.cross(d1 - d0, d2 - d0)
+    new_mag = np.linalg.norm(new_cross, axis=1)
     dots = np.sum(new_cross * base_n, axis=1)
     base_mag = np.linalg.norm(base_n, axis=1)
-    return int(np.sum((base_mag > 1e-6) & (dots < -1e-12)))
+    flipped_sub = (base_mag > 1e-6) & (new_mag > 1e-12) & np.isfinite(dots) & (dots < -1e-12)
+    return sub_idx[flipped_sub].astype(np.int32)
+
+
+def count_flipped_faces(graph: MeshGraph, deformed_verts: np.ndarray) -> int:
+    """Count triangles whose face normal flipped (> 90 deg) relative to baseline."""
+    return int(_find_flipped_triangles(graph, deformed_verts).shape[0])
 
 
 def compute_ledge_jump_mm(
@@ -440,14 +632,10 @@ def compute_backface_scores(
 
         if ao_openness is not None and len(ao_openness) == n_verts:
             occ_score = 1.0 - np.clip(ao_openness.astype(np.float32), 0.0, 1.0)
-            scores = np.clip(0.75 * occ_score + 0.25 * centroid_score, 0.0, 1.0).astype(
-                np.float32
-            )
+            scores = np.clip(0.75 * occ_score + 0.25 * centroid_score, 0.0, 1.0).astype(np.float32)
         elif outward_hit_mask is not None and len(outward_hit_mask) == n_verts:
             occ_score = outward_hit_mask.astype(np.float32)
-            scores = np.clip(0.65 * occ_score + 0.35 * centroid_score, 0.0, 1.0).astype(
-                np.float32
-            )
+            scores = np.clip(0.65 * occ_score + 0.35 * centroid_score, 0.0, 1.0).astype(np.float32)
         else:
             scores = centroid_score.astype(np.float32)
 
@@ -466,22 +654,32 @@ def compute_region_displacement(
     ao_openness: np.ndarray | None = None,
     metrics_out: dict[str, Any] | None = None,
     cancel_event: threading.Event | None = None,
+    *,
+    precomputed_elig: np.ndarray | None = None,
+    precomputed_taper: tuple[np.ndarray, float] | None = None,
 ) -> np.ndarray:
     """Compute local-space displacement vectors ``(V, 3)`` for a single region."""
     n_verts = graph.verts.shape[0]
-    elig = compute_thickness_eligibility(
-        thickness_mm,
-        float(params.thicken_threshold_mm),
-        bool(params.thicken_threshold_enabled),
+    elig = (
+        precomputed_elig
+        if precomputed_elig is not None
+        else compute_thickness_eligibility(
+            thickness_mm,
+            float(params.thicken_threshold_mm),
+            bool(params.thicken_threshold_enabled),
+        )
     )
-    taper_w, taper_end_mm = compute_caution_taper_weights(
-        thickness_mm,
-        danger_mm=float(params.caution_danger_mm),
-        safe_mm=float(params.caution_safe_mm),
-        enabled=bool(params.caution_taper_enabled),
-        curve=str(params.caution_taper_curve),
-        span=float(params.caution_taper_span),
-    )
+    if precomputed_taper is not None:
+        taper_w, taper_end_mm = precomputed_taper
+    else:
+        taper_w, taper_end_mm = compute_caution_taper_weights(
+            thickness_mm,
+            danger_mm=float(params.caution_danger_mm),
+            safe_mm=float(params.caution_safe_mm),
+            enabled=bool(params.caution_taper_enabled),
+            curve=str(params.caution_taper_curve),
+            span=float(params.caution_taper_span),
+        )
     eff_weights = (weights * elig * taper_w).astype(np.float32)
     if n_verts == 0 or not np.any(eff_weights > 1e-6):
         if metrics_out is not None:
@@ -497,6 +695,8 @@ def compute_region_displacement(
     if params.caution_taper_enabled:
         taper_mask = thickness_mm < float(taper_end_mm)
         allow_mask = taper_mask if allow_mask is None else (allow_mask & taper_mask)
+    if params.crease_stop_enabled:
+        allow_mask = sel_mask if allow_mask is None else (allow_mask & sel_mask)
 
     smooth_iters = max(int(params.smooth_iterations), 0)
     eff_max_slope = (
@@ -512,6 +712,7 @@ def compute_region_displacement(
             max_slope=eff_max_slope,
             crease_stop_enabled=bool(params.crease_stop_enabled),
             crease_angle_deg=float(params.crease_angle_deg),
+            crease_width_mm=float(params.crease_width_mm),
             allow_mask=allow_mask,
             cancel_event=cancel_event,
         )
@@ -571,9 +772,7 @@ def compute_region_displacement(
                         | (eff_weights[dst] < 0.98)
                     )
                 else:
-                    cliff_e = cliff_e & (
-                        (eff_weights[src] < 0.98) | (eff_weights[dst] < 0.98)
-                    )
+                    cliff_e = cliff_e & ((eff_weights[src] < 0.98) | (eff_weights[dst] < 0.98))
                 if np.any(cliff_e):
                     cliff_v = np.zeros(n_verts, dtype=bool)
                     cliff_v[src[cliff_e]] = True
@@ -612,9 +811,7 @@ def compute_region_displacement(
             act_s = smooth_w > 1e-4
             if np.any(act_s):
                 e_act = valid_e & (act_s[src] | act_s[dst])
-                med_edge = (
-                    float(np.median(graph.edge_lengths_mm[e_act])) if np.any(e_act) else 0.25
-                )
+                med_edge = float(np.median(graph.edge_lengths_mm[e_act])) if np.any(e_act) else 0.25
                 density_scale = float(np.clip(0.25 / max(med_edge, 0.05), 1.0, 3.0))
                 n_passes = int(np.clip(round(smooth_iters * 1.5 * density_scale), 1, 48))
                 core_protect = (eff_weights >= 0.98) & (~cliff_zone)
@@ -667,6 +864,7 @@ def compute_region_displacement(
             raw_mm = (0.5 * shaped_def * eff_weights).astype(np.float32)
         return raw_mm, deficit
 
+    bf_scores: np.ndarray | None = None
     if mode == "MIN_FLOOR":
         target = float(params.target_thickness_mm)
         raw_disp, deficit = _floor_half_disp(target, soft_ramp=True)
@@ -694,7 +892,7 @@ def compute_region_displacement(
 
     elif mode == "BACKFACE_WEIGHTED":
         if params.target_thickness_mm > 0.0:
-            raw_base, _ = _floor_half_disp(float(params.target_thickness_mm), soft_ramp=False)
+            raw_base, _ = _floor_half_disp(float(params.target_thickness_mm), soft_ramp=True)
         else:
             base_mm = np.full(n_verts, float(params.delta_thickness_mm) * 0.5, dtype=np.float32)
             raw_base = (base_mm * eff_weights).astype(np.float32)
@@ -708,6 +906,35 @@ def compute_region_displacement(
             ao_openness=ao_openness,
             flip_backface_side=bool(params.flip_backface_side),
         )
+        if graph.edge_src.shape[0] > 0 and np.any(sel_mask):
+            e_sel = sel_mask[graph.edge_src] | sel_mask[graph.indices]
+            med_e_sc = float(np.median(graph.edge_lengths_mm[e_sel])) if np.any(e_sel) else 1.0
+            if med_e_sc < 0.6:
+                sc_iters = int(np.clip(round(0.30 / max(med_e_sc, 0.03)), 0, 16))
+                if sc_iters > 0:
+                    sc_ew = (
+                        np.clip(
+                            np.sum(
+                                graph.normals[graph.edge_src] * graph.normals[graph.indices],
+                                axis=1,
+                            ),
+                            0.15,
+                            1.0,
+                        )
+                        ** 2
+                    ).astype(np.float32)
+                    sc_active = (sel_mask & allow_mask) if allow_mask is not None else sel_mask
+                    scores = _smooth_scalar_active(
+                        graph,
+                        scores,
+                        sc_active,
+                        iterations=sc_iters,
+                        alpha=0.5,
+                        crease_stop_enabled=bool(params.crease_stop_enabled),
+                        crease_angle_deg=float(params.crease_angle_deg),
+                        edge_weights=sc_ew,
+                    )
+        bf_scores = scores
         bias = float(np.clip(params.backface_bias, 0.0, 1.0))
         side_factor = (1.0 - bias) + 2.0 * bias * scores
         disp_mm = (env_base * side_factor).astype(np.float32)
@@ -799,7 +1026,12 @@ def compute_region_displacement(
             med_edge = float(np.median(graph.edge_lengths_mm[e_act])) if np.any(e_act) else 0.1
             max_d = float(np.max(disp_mm[act_d]))
             n_iters = int(np.clip(round(max_d / max(med_edge, 0.05)), 2, 12))
-            disp_dir = compute_smoothed_normals_active(graph, act_d, iterations=n_iters)
+            if mode == "BACKFACE_WEIGHTED":
+                disp_dir = _compute_bilateral_smoothed_normals_active(
+                    graph, act_d, iterations=min(n_iters, 4)
+                )
+            else:
+                disp_dir = compute_smoothed_normals_active(graph, act_d, iterations=n_iters)
         else:
             disp_dir = graph.normals
 
@@ -830,8 +1062,56 @@ def compute_region_displacement(
         )
         metrics_out["disp_mm_array"] = disp_mm
 
-    disp_local = (disp_mm / np.float32(safe_scale))[:, None] * disp_dir
-    return disp_local.astype(np.float32)
+    disp_local = ((disp_mm / np.float32(safe_scale))[:, None] * disp_dir).astype(np.float32)
+    if mode == "BACKFACE_WEIGHTED" and bf_scores is not None:
+        disp_local = _relax_backface_rim_displacement(
+            graph,
+            disp_local,
+            sel_mask,
+            bf_scores,
+            allow_mask=allow_mask,
+            crease_stop_enabled=bool(params.crease_stop_enabled),
+            crease_angle_deg=float(params.crease_angle_deg),
+        )
+        if metrics_out is not None and np.any(sel_mask):
+            final_disp_mm = (np.linalg.norm(disp_local, axis=1) * np.float32(safe_scale)).astype(
+                np.float32
+            )
+            metrics_out["disp_mm_array"] = final_disp_mm
+            front_m = sel_mask & (bf_scores < 0.4)
+            back_m = sel_mask & (bf_scores > 0.6)
+            disp_f = float(np.mean(final_disp_mm[front_m])) if np.any(front_m) else 0.0
+            disp_b = float(np.mean(final_disp_mm[back_m])) if np.any(back_m) else 0.0
+            ratio = (disp_b / disp_f) if disp_f > 1e-6 else (disp_b / 1e-4 if disp_b > 0 else 1.0)
+            metrics_out["backface_disp_front_mm"] = disp_f
+            metrics_out["backface_disp_back_mm"] = disp_b
+            metrics_out["backface_ratio"] = float(ratio)
+            metrics_out["additive_mean_normal_shift_mm"] = float(np.mean(final_disp_mm[sel_mask]))
+    if disp_dir is not graph.normals and graph.tris.shape[0] > 0:
+        dir_work = disp_dir.astype(np.float32, copy=True)
+        eff_mag_mm = (
+            (np.linalg.norm(disp_local, axis=1) * np.float32(safe_scale)).astype(np.float32)
+            if mode == "BACKFACE_WEIGHTED"
+            else disp_mm
+        )
+        for pass_idx in range(6):
+            flipped_tris = _find_flipped_triangles(graph, graph.verts + disp_local)
+            if flipped_tris.size == 0:
+                break
+            bad_v = np.unique(graph.tris[flipped_tris])
+            if pass_idx == 0:
+                blended = 0.5 * dir_work[bad_v] + 0.5 * graph.normals[bad_v]
+                b_norm = np.linalg.norm(blended, axis=1, keepdims=True)
+                valid_b = b_norm[:, 0] > 1e-12
+                dir_work[bad_v[valid_b]] = (blended[valid_b] / b_norm[valid_b]).astype(np.float32)
+                if not np.all(valid_b):
+                    dir_work[bad_v[~valid_b]] = graph.normals[bad_v[~valid_b]]
+            else:
+                dir_work[bad_v] = graph.normals[bad_v]
+            disp_local[bad_v] = (
+                (eff_mag_mm[bad_v] / np.float32(safe_scale))[:, None] * dir_work[bad_v]
+            ).astype(np.float32)
+    return disp_local
 
 
 def taubin_smooth_transition(
@@ -863,7 +1143,7 @@ def taubin_smooth_transition(
             )
         return cur
 
-    w = np.clip(region_weights, 0.0, 1.0)
+    w = np.clip(np.nan_to_num(region_weights, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
     cb = float(np.clip(core_blend, 0.0, 0.5))
     band_w = np.where(
         w > 1e-4,
@@ -871,8 +1151,7 @@ def taubin_smooth_transition(
         0.0,
     ).astype(np.float32)
 
-    band_verts = int(np.sum(band_w > 1e-4))
-    if band_verts == 0:
+    def _fill_noop_metrics() -> None:
         if metrics_out is not None:
             metrics_out.update(
                 {
@@ -885,6 +1164,10 @@ def taubin_smooth_transition(
                     "smooth_vol_retain_pct": 100.0,
                 }
             )
+
+    band_verts = int(np.sum(band_w > 1e-4))
+    if band_verts == 0:
+        _fill_noop_metrics()
         return cur
 
     ref_base = base_verts if base_verts is not None else graph.verts
@@ -894,6 +1177,7 @@ def taubin_smooth_transition(
     active_band = band_w > 1e-4
     e_mask = active_band[graph.edge_src] | active_band[graph.indices]
     if not np.any(e_mask):
+        _fill_noop_metrics()
         return cur
     src = graph.edge_src[e_mask]
     dst = graph.indices[e_mask]
@@ -1006,6 +1290,7 @@ def evaluate_region_stack(
                     falloff_mm=float(reg.falloff_mm),
                     crease_stop_enabled=bool(reg.crease_stop_enabled),
                     crease_angle_deg=float(reg.crease_angle_deg),
+                    crease_width_mm=float(reg.crease_width_mm),
                     danger_mm=float(reg.caution_danger_mm),
                     safe_mm=float(reg.caution_safe_mm),
                     thicken_threshold_enabled=bool(reg.thicken_threshold_enabled),
@@ -1020,9 +1305,10 @@ def evaluate_region_stack(
                 dists = compute_geodesic_distances(
                     graph,
                     eff_seeds,
-                    max_radius_mm=reg.spread_mm + reg.falloff_mm,
+                    max_radius_mm=float(reg.spread_mm),
                     crease_stop_enabled=reg.crease_stop_enabled,
                     crease_angle_deg=reg.crease_angle_deg,
+                    crease_width_mm=float(reg.crease_width_mm),
                     stats_out=geo_stats,
                     cancel_event=cancel_event,
                 )
@@ -1049,7 +1335,7 @@ def evaluate_region_stack(
             float(reg.thicken_threshold_mm),
             bool(reg.thicken_threshold_enabled),
         )
-        taper_w, _ = compute_caution_taper_weights(
+        taper_pair = compute_caution_taper_weights(
             thickness_mm,
             danger_mm=float(reg.caution_danger_mm),
             safe_mm=float(reg.caution_safe_mm),
@@ -1057,10 +1343,14 @@ def evaluate_region_stack(
             curve=str(reg.caution_taper_curve),
             span=float(reg.caution_taper_span),
         )
+        taper_w = taper_pair[0]
         gated_w = (w * elig * taper_w).astype(np.float32)
         per_region_weights.append(gated_w)
 
-        if not reg.enabled or not eff_seeds or not np.any(gated_w > 1e-6):
+        has_seeds_or_precomp = bool(eff_seeds) or (
+            precomputed_weights is not None and idx < len(precomputed_weights)
+        )
+        if not reg.enabled or not has_seeds_or_precomp or not np.any(gated_w > 1e-6):
             elapsed_reg = (time.perf_counter() - t_reg_0) * 1000.0
             region_records.append(
                 (reg, gated_w, np.zeros((n_verts, 3), dtype=np.float32), {}, elapsed_reg, sel_rep)
@@ -1078,6 +1368,8 @@ def evaluate_region_stack(
             ao_openness=ao_openness,
             metrics_out=reg_metrics if diagnostics_out is not None else None,
             cancel_event=cancel_event,
+            precomputed_elig=elig,
+            precomputed_taper=taper_pair,
         )
         elapsed_reg = (time.perf_counter() - t_reg_0) * 1000.0
 
