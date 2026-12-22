@@ -641,11 +641,11 @@ def _group_equal_rows_union(keys_contiguous: np.ndarray, uf: _UnionFind, elem_id
     diff = np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1
     starts = np.concatenate(([0], diff))
     ends = np.concatenate((diff, [n]))
-    for s, e in zip(starts.tolist(), ends.tolist()):
-        if e - s > 1:
-            root = int(sorted_ids[s])
-            for k in range(s + 1, e):
-                uf.union(root, int(sorted_ids[k]))
+    multi = np.flatnonzero((ends - starts) > 1)
+    for s, e in zip(starts[multi].tolist(), ends[multi].tolist()):
+        root = int(sorted_ids[s])
+        for k in range(s + 1, e):
+            uf.union(root, int(sorted_ids[k]))
 
 
 def _weld_vertices_spatial(positions: np.ndarray, weld_tol: float) -> tuple[np.ndarray, int]:
@@ -659,29 +659,439 @@ def _weld_vertices_spatial(positions: np.ndarray, weld_tol: float) -> tuple[np.n
         return np.zeros(0, dtype=np.int64), 0
 
     pos = np.ascontiguousarray(positions, dtype=np.float64) + 0.0  # Canonicalize -0.0 -> +0.0
-    uf = _UnionFind(n)
-    elem_ids = np.arange(n, dtype=np.int64)
+    byte_width = pos.shape[1] * pos.dtype.itemsize
+    pos_view = pos.view(np.dtype((np.void, byte_width))).reshape(-1)
+    _, first_idx, inv = np.unique(pos_view, return_index=True, return_inverse=True)
+    uniq_pos = np.ascontiguousarray(pos[first_idx])
+    num_uniq = uniq_pos.shape[0]
 
-    vmin = pos.min(axis=0)
-    vmax = pos.max(axis=0)
+    vmin = uniq_pos.min(axis=0)
+    vmax = uniq_pos.max(axis=0)
     diag = float(np.linalg.norm(vmax - vmin))
 
-    if weld_tol <= 0.0 or diag <= 0.0:
-        _group_equal_rows_union(pos, uf, elem_ids)
-    else:
-        delta = weld_tol * diag
-        cell_size = 2.0 * delta
-        for sx in (0.0, delta):
-            for sy in (0.0, delta):
-                for sz in (0.0, delta):
-                    shift = np.array((sx, sy, sz), dtype=np.float64)
-                    coords = np.floor((pos - vmin + shift) / cell_size).astype(np.int64)
-                    _group_equal_rows_union(np.ascontiguousarray(coords), uf, elem_ids)
+    if weld_tol <= 0.0 or diag <= 0.0 or num_uniq <= 1:
+        return inv.astype(np.int64), num_uniq
 
-    roots = np.array([uf.find(i) for i in range(n)], dtype=np.int64)
-    _, dense_ids = np.unique(roots, return_inverse=True)
-    num_welded = int(dense_ids.max()) + 1 if dense_ids.size > 0 else 0
-    return dense_ids.astype(np.int64), num_welded
+    uf = _UnionFind(num_uniq)
+    elem_ids = np.arange(num_uniq, dtype=np.int64)
+    delta = weld_tol * diag
+    cell_size = 2.0 * delta
+    for sx in (0.0, delta):
+        for sy in (0.0, delta):
+            for sz in (0.0, delta):
+                shift = np.array((sx, sy, sz), dtype=np.float64)
+                coords = np.floor((uniq_pos - vmin + shift) / cell_size).astype(np.int64)
+                _group_equal_rows_union(np.ascontiguousarray(coords), uf, elem_ids)
+
+    roots = np.array([uf.find(i) for i in range(num_uniq)], dtype=np.int64)
+    _, uniq_dense = np.unique(roots, return_inverse=True)
+    num_welded = int(uniq_dense.max()) + 1 if uniq_dense.size > 0 else 0
+    return uniq_dense[inv].astype(np.int64), num_welded
+
+
+def _clip_segments_2d_to_tris_2d(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    v0: np.ndarray,
+    v1: np.ndarray,
+    v2: np.ndarray,
+    tol_2d: float,
+    require_positive_dim: bool,
+) -> bool:
+    """Vectorized Cyrus-Beck 2D segment-vs-triangle clipping on `(N, 2)` arrays."""
+    area2 = (v1[:, 0] - v0[:, 0]) * (v2[:, 1] - v0[:, 1]) - (v1[:, 1] - v0[:, 1]) * (v2[:, 0] - v0[:, 0])
+    flip = area2 < 0.0
+    if flip.any():
+        v1 = v1.copy()
+        v2 = v2.copy()
+        tmp = v1[flip].copy()
+        v1[flip] = v2[flip]
+        v2[flip] = tmp
+    valid = np.abs(area2) > 1e-24
+    if not valid.any():
+        return False
+
+    d = p1 - p0
+    s_min = np.zeros(p0.shape[0], dtype=np.float64)
+    s_max = np.ones(p0.shape[0], dtype=np.float64)
+    alive = valid.copy()
+    d_len = np.hypot(d[:, 0], d[:, 1])
+    d_scale = np.maximum(d_len, 1.0)
+
+    for va, vb in ((v0, v1), (v1, v2), (v2, v0)):
+        e = vb - va
+        nx = -e[:, 1]
+        ny = e[:, 0]
+        elen = np.hypot(nx, ny)
+        num = (p0[:, 0] - va[:, 0]) * nx + (p0[:, 1] - va[:, 1]) * ny
+        denom = d[:, 0] * nx + d[:, 1] * ny
+        rhs = -tol_2d * elen
+
+        par = np.abs(denom) <= 1e-15 * elen * d_scale
+        alive &= ~(par & (num < rhs))
+
+        pos = (~par) & (denom > 0.0)
+        if pos.any():
+            s_min[pos] = np.maximum(s_min[pos], (rhs[pos] - num[pos]) / denom[pos])
+
+        neg = (~par) & (denom < 0.0)
+        if neg.any():
+            s_max[neg] = np.minimum(s_max[neg], (rhs[neg] - num[neg]) / denom[neg])
+
+        alive &= s_min <= s_max + 1e-12
+        if not alive.any():
+            return False
+
+    if require_positive_dim:
+        overlap_len = (s_max - s_min) * d_len
+        return bool(np.any(alive & (overlap_len > np.maximum(1e-6 * d_len, 1e-12))))
+    return bool(np.any(alive & (s_min <= s_max + 1e-12)))
+
+
+def _coplanar_tri_batch_intersects(
+    ta: np.ndarray,
+    tb_batch: np.ndarray,
+    drop_axis: int,
+    tol_2d: float,
+    require_positive_dim: bool,
+) -> bool:
+    """Test if triangle `ta` overlaps any triangle in `tb_batch` projected along `drop_axis`."""
+    axes = [ax for ax in range(3) if ax != drop_axis]
+    a2 = ta[:, axes]
+    b2 = tb_batch[:, :, axes]
+    k = tb_batch.shape[0]
+
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        p0 = np.broadcast_to(a2[i], (k, 2))
+        p1 = np.broadcast_to(a2[j], (k, 2))
+        if _clip_segments_2d_to_tris_2d(p0, p1, b2[:, 0], b2[:, 1], b2[:, 2], tol_2d, require_positive_dim):
+            return True
+
+    va = np.broadcast_to(a2[0], (k, 2))
+    vb = np.broadcast_to(a2[1], (k, 2))
+    vc = np.broadcast_to(a2[2], (k, 2))
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        if _clip_segments_2d_to_tris_2d(b2[:, i], b2[:, j], va, vb, vc, tol_2d, require_positive_dim):
+            return True
+    return False
+
+
+def _moller_interval(pts_1d: np.ndarray, d: np.ndarray, eps_d: float) -> tuple[np.ndarray, np.ndarray]:
+    """Compute projected intersection-line `[tmin, tmax]` intervals for a batch of triangles."""
+    m = d.shape[0]
+    tmin = np.full(m, np.inf, dtype=np.float64)
+    tmax = np.full(m, -np.inf, dtype=np.float64)
+    for k in range(3):
+        on = np.abs(d[:, k]) <= eps_d
+        if on.any():
+            tmin[on] = np.minimum(tmin[on], pts_1d[on, k])
+            tmax[on] = np.maximum(tmax[on], pts_1d[on, k])
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        cross = (d[:, i] * d[:, j]) < 0.0
+        if cross.any():
+            di = d[cross, i]
+            dj = d[cross, j]
+            p = pts_1d[cross, i] + (pts_1d[cross, j] - pts_1d[cross, i]) * (di / (di - dj))
+            tmin[cross] = np.minimum(tmin[cross], p)
+            tmax[cross] = np.maximum(tmax[cross], p)
+    return tmin, tmax
+
+
+def _single_tri_vs_batch_intersects(
+    ta: np.ndarray,
+    tb: np.ndarray,
+    contact_tol: float,
+    num_eps: float,
+    require_positive_dim: bool,
+) -> bool:
+    """Test whether a single triangle `ta` `(3, 3)` touches or intersects any triangle in `tb` `(M, 3, 3)`."""
+    if tb.shape[0] == 0:
+        return False
+    na = np.cross(ta[1] - ta[0], ta[2] - ta[0])
+    na_len = float(np.linalg.norm(na))
+    if na_len <= 1e-30:
+        return False
+    na_u = na / na_len
+
+    nb = np.cross(tb[:, 1] - tb[:, 0], tb[:, 2] - tb[:, 0])
+    nb_len = np.linalg.norm(nb, axis=1)
+    valid_b = nb_len > 1e-30
+    if not valid_b.any():
+        return False
+    tb = tb[valid_b]
+    nb_u = nb[valid_b] / nb_len[valid_b, None]
+
+    plane_tol = max(contact_tol, num_eps)
+
+    db = np.einsum("ijk,k->ij", tb - ta[0], na_u)
+    keep = ~(np.all(db > plane_tol, axis=1) | np.all(db < -plane_tol, axis=1))
+    if not keep.any():
+        return False
+    tb = tb[keep]
+    nb_u = nb_u[keep]
+    db = db[keep]
+
+    da = np.einsum("ijk,ik->ij", ta[None, :, :] - tb[:, 0:1, :], nb_u)
+    keep2 = ~(np.all(da > plane_tol, axis=1) | np.all(da < -plane_tol, axis=1))
+    if not keep2.any():
+        return False
+    tb = tb[keep2]
+    nb_u = nb_u[keep2]
+    db = db[keep2]
+    da = da[keep2]
+
+    d_line = np.cross(na_u[None, :], nb_u)
+    d_len = np.linalg.norm(d_line, axis=1)
+    tol_2d = num_eps if require_positive_dim else plane_tol
+
+    near_plane_a = (d_len < 1e-7) | np.all(np.abs(db) <= plane_tol, axis=1)
+    if near_plane_a.any():
+        drop_a = int(np.argmax(np.abs(na_u)))
+        if _coplanar_tri_batch_intersects(ta, tb[near_plane_a], drop_a, tol_2d, require_positive_dim):
+            return True
+
+    near_plane_b = (~near_plane_a) & np.all(np.abs(da) <= plane_tol, axis=1)
+    if near_plane_b.any():
+        tb_b = tb[near_plane_b]
+        drop_axes = np.argmax(np.abs(nb_u[near_plane_b]), axis=1)
+        for ax in (0, 1, 2):
+            sub_mask = drop_axes == ax
+            if sub_mask.any():
+                if _coplanar_tri_batch_intersects(ta, tb_b[sub_mask], ax, tol_2d, require_positive_dim):
+                    return True
+
+    non_cop = ~(near_plane_a | near_plane_b)
+    if non_cop.any():
+        tb_nc = tb[non_cop]
+        db_nc = db[non_cop]
+        da_nc = da[non_cop]
+        d_nc = d_line[non_cop]
+        dom = np.argmax(np.abs(d_nc), axis=1)
+        idx_k = np.arange(tb_nc.shape[0])
+        pa_1d = ta[:, dom].T
+        pb_1d = tb_nc[idx_k, :, dom]
+
+        a_min, a_max = _moller_interval(pa_1d, da_nc, plane_tol)
+        b_min, b_max = _moller_interval(pb_1d, db_nc, plane_tol)
+
+        lo = np.maximum(a_min, b_min)
+        hi = np.minimum(a_max, b_max)
+        valid_iv = np.isfinite(lo) & np.isfinite(hi)
+        if require_positive_dim:
+            span = np.maximum(a_max - a_min, b_max - b_min)
+            if np.any(valid_iv & ((hi - lo) > np.maximum(1e-6 * span, num_eps * 10.0))):
+                return True
+        else:
+            if np.any(valid_iv & (lo <= hi + plane_tol)):
+                return True
+
+    return False
+
+
+def _tri_sets_intersect(
+    ta: np.ndarray,
+    mins_a: np.ndarray,
+    maxs_a: np.ndarray,
+    tb: np.ndarray,
+    mins_b: np.ndarray,
+    maxs_b: np.ndarray,
+    contact_tol: float,
+    num_eps: float,
+    require_positive_dim: bool,
+    depth: int = 0,
+) -> bool:
+    """Recursively test whether any triangle in set A touches or intersects any triangle in set B."""
+    na_cnt = ta.shape[0]
+    nb_cnt = tb.shape[0]
+    if na_cnt == 0 or nb_cnt == 0:
+        return False
+    if na_cnt > nb_cnt:
+        ta, mins_a, maxs_a, tb, mins_b, maxs_b = tb, mins_b, maxs_b, ta, mins_a, maxs_a
+        na_cnt, nb_cnt = nb_cnt, na_cnt
+    pad = contact_tol + num_eps
+
+    if na_cnt <= 128 or depth >= 12 or na_cnt * nb_cnt <= 65536:
+        for i in range(na_cnt):
+            m = np.all(mins_b <= maxs_a[i] + pad, axis=1) & np.all(maxs_b >= mins_a[i] - pad, axis=1)
+            if m.any() and _single_tri_vs_batch_intersects(ta[i], tb[m], contact_tol, num_eps, require_positive_dim):
+                return True
+        return False
+
+    centroids_a = 0.5 * (mins_a + maxs_a)
+    spread = centroids_a.max(axis=0) - centroids_a.min(axis=0)
+    ax = int(np.argmax(spread))
+    if spread[ax] <= 0.0:
+        for i in range(na_cnt):
+            m = np.all(mins_b <= maxs_a[i] + pad, axis=1) & np.all(maxs_b >= mins_a[i] - pad, axis=1)
+            if m.any() and _single_tri_vs_batch_intersects(ta[i], tb[m], contact_tol, num_eps, require_positive_dim):
+                return True
+        return False
+
+    mid = float(np.median(centroids_a[:, ax]))
+    left_a = centroids_a[:, ax] <= mid
+    if left_a.all() or (~left_a).all():
+        left_a = centroids_a[:, ax] < mid
+        if left_a.all() or (~left_a).all():
+            for i in range(na_cnt):
+                m = np.all(mins_b <= maxs_a[i] + pad, axis=1) & np.all(maxs_b >= mins_a[i] - pad, axis=1)
+                if m.any() and _single_tri_vs_batch_intersects(
+                    ta[i], tb[m], contact_tol, num_eps, require_positive_dim
+                ):
+                    return True
+            return False
+
+    for mask_side in (left_a, ~left_a):
+        sub_mins_a = mins_a[mask_side]
+        sub_maxs_a = maxs_a[mask_side]
+        bmin = sub_mins_a.min(axis=0) - pad
+        bmax = sub_maxs_a.max(axis=0) + pad
+        mb = np.all(mins_b <= bmax, axis=1) & np.all(maxs_b >= bmin, axis=1)
+        if mb.any() and _tri_sets_intersect(
+            ta[mask_side],
+            sub_mins_a,
+            sub_maxs_a,
+            tb[mb],
+            mins_b[mb],
+            maxs_b[mb],
+            contact_tol,
+            num_eps,
+            require_positive_dim,
+            depth + 1,
+        ):
+            return True
+    return False
+
+
+def _merge_intersecting_components(
+    all_used_pos: np.ndarray,
+    all_tris: np.ndarray,
+    tri_mins: np.ndarray,
+    tri_maxs: np.ndarray,
+    raw_comp_ids: np.ndarray,
+    num_comps: int,
+    weld_tol: float,
+    connectivity: str,
+) -> tuple[np.ndarray, int]:
+    """Merge topologically separate components whose triangles physically touch or intersect in 3D."""
+    if num_comps <= 1:
+        return raw_comp_ids, num_comps
+
+    scene_min = tri_mins.min(axis=0)
+    scene_max = tri_maxs.max(axis=0)
+    scene_diag = float(np.linalg.norm(scene_max - scene_min))
+    contact_tol = weld_tol * scene_diag
+    num_eps = 1e-12 * max(scene_diag, 1.0)
+    pad = contact_tol + num_eps
+    require_positive_dim = connectivity == "edge"
+
+    order = np.argsort(raw_comp_ids, kind="mergesort")
+    sorted_cids = raw_comp_ids[order]
+    diff = np.flatnonzero(sorted_cids[1:] != sorted_cids[:-1]) + 1
+    starts = np.concatenate(([0], diff))
+    ends = np.concatenate((diff, [raw_comp_ids.shape[0]]))
+
+    comp_slices: list[np.ndarray] = []
+    comp_bmins = np.empty((num_comps, 3), dtype=np.float64)
+    comp_bmaxs = np.empty((num_comps, 3), dtype=np.float64)
+    for cid, (s, e) in enumerate(zip(starts.tolist(), ends.tolist())):
+        sl = order[s:e]
+        comp_slices.append(sl)
+        comp_bmins[cid] = tri_mins[sl].min(axis=0)
+        comp_bmaxs[cid] = tri_maxs[sl].max(axis=0)
+
+    # Sweep-and-prune along the axis with widest component min-bound spread
+    spread = comp_bmins.max(axis=0) - comp_bmins.min(axis=0)
+    sweep_ax = int(np.argmax(spread))
+    other_axes = [ax for ax in range(3) if ax != sweep_ax]
+    ax1, ax2 = other_axes[0], other_axes[1]
+
+    s_order = np.argsort(comp_bmins[:, sweep_ax], kind="mergesort")
+    sorted_bmins = comp_bmins[s_order]
+    sorted_bmaxs = comp_bmaxs[s_order]
+
+    candidate_pairs: list[tuple[int, int]] = []
+    min_sweep = sorted_bmins[:, sweep_ax]
+    for a_idx in range(num_comps - 1):
+        hi = int(np.searchsorted(min_sweep, sorted_bmaxs[a_idx, sweep_ax] + pad, side="right"))
+        if hi <= a_idx + 1:
+            continue
+        sl_min1 = sorted_bmins[a_idx + 1 : hi, ax1]
+        sl_max1 = sorted_bmaxs[a_idx + 1 : hi, ax1]
+        sl_min2 = sorted_bmins[a_idx + 1 : hi, ax2]
+        sl_max2 = sorted_bmaxs[a_idx + 1 : hi, ax2]
+        ov = (
+            (sl_min1 <= sorted_bmaxs[a_idx, ax1] + pad)
+            & (sl_max1 >= sorted_bmins[a_idx, ax1] - pad)
+            & (sl_min2 <= sorted_bmaxs[a_idx, ax2] + pad)
+            & (sl_max2 >= sorted_bmins[a_idx, ax2] - pad)
+        )
+        if ov.any():
+            ci = int(s_order[a_idx])
+            for b_rel in np.flatnonzero(ov).tolist():
+                cj = int(s_order[a_idx + 1 + b_rel])
+                candidate_pairs.append((ci, cj))
+
+    if not candidate_pairs:
+        return raw_comp_ids, num_comps
+
+    # Test smallest component pairs first so small shells merge cheaply
+    candidate_pairs.sort(key=lambda pair: min(comp_slices[pair[0]].shape[0], comp_slices[pair[1]].shape[0]))
+
+    comp_uf = _UnionFind(num_comps)
+    merged_any = False
+    for ci, cj in candidate_pairs:
+        if comp_uf.find(ci) == comp_uf.find(cj):
+            continue
+        si = comp_slices[ci]
+        sj = comp_slices[cj]
+
+        # 3-step reciprocal AABB tightening
+        mi = np.all(tri_mins[si] <= comp_bmaxs[cj] + pad, axis=1) & np.all(
+            tri_maxs[si] >= comp_bmins[cj] - pad, axis=1
+        )
+        if not mi.any():
+            continue
+        si_sub = si[mi]
+        sub_i_min = tri_mins[si_sub].min(axis=0)
+        sub_i_max = tri_maxs[si_sub].max(axis=0)
+
+        mj = np.all(tri_mins[sj] <= sub_i_max + pad, axis=1) & np.all(tri_maxs[sj] >= sub_i_min - pad, axis=1)
+        if not mj.any():
+            continue
+        sj_sub = sj[mj]
+        sub_j_min = tri_mins[sj_sub].min(axis=0)
+        sub_j_max = tri_maxs[sj_sub].max(axis=0)
+
+        mi2 = np.all(tri_mins[si_sub] <= sub_j_max + pad, axis=1) & np.all(
+            tri_maxs[si_sub] >= sub_j_min - pad, axis=1
+        )
+        if not mi2.any():
+            continue
+        si_sub = si_sub[mi2]
+
+        ta = all_used_pos[all_tris[si_sub]]
+        tb = all_used_pos[all_tris[sj_sub]]
+        if _tri_sets_intersect(
+            ta,
+            tri_mins[si_sub],
+            tri_maxs[si_sub],
+            tb,
+            tri_mins[sj_sub],
+            tri_maxs[sj_sub],
+            contact_tol,
+            num_eps,
+            require_positive_dim,
+        ):
+            comp_uf.union(ci, cj)
+            merged_any = True
+
+    if not merged_any:
+        return raw_comp_ids, num_comps
+
+    comp_roots = np.array([comp_uf.find(c) for c in range(num_comps)], dtype=np.int64)
+    _, dense_comp = np.unique(comp_roots, return_inverse=True)
+    new_comp_ids = dense_comp[raw_comp_ids]
+    return new_comp_ids.astype(np.int64), int(dense_comp.max()) + 1
 
 
 def _analyze_components(
@@ -691,6 +1101,7 @@ def _analyze_components(
     metric: str,
     keep_components: int,
     min_ratio: float,
+    merge_intersecting: bool = True,
 ) -> tuple[
     list[np.ndarray],  # per-instance boolean keep mask over faces_local
     list[ComponentInfo],
@@ -782,6 +1193,18 @@ def _analyze_components(
 
     tri_mins = np.minimum(np.minimum(v0, v1), v2)
     tri_maxs = np.maximum(np.maximum(v0, v1), v2)
+
+    if merge_intersecting and num_comps > 1:
+        raw_comp_ids, num_comps = _merge_intersecting_components(
+            all_used_pos=all_used_pos,
+            all_tris=all_tris,
+            tri_mins=tri_mins,
+            tri_maxs=tri_maxs,
+            raw_comp_ids=raw_comp_ids,
+            num_comps=num_comps,
+            weld_tol=weld_tol,
+            connectivity=connectivity,
+        )
 
     order = np.argsort(raw_comp_ids, kind="mergesort")
     sorted_cids = raw_comp_ids[order]
@@ -1553,6 +1976,7 @@ def clean_glb_file(
     metric: str = "area",
     weld_tol: float = 1e-5,
     connectivity: str = "vertex",
+    merge_intersecting: bool = True,
     export_stl: bool = False,
     stl_up_axis: str = "z",
     dry_run: bool = False,
@@ -1570,6 +1994,7 @@ def clean_glb_file(
         metric: Ranking metric for components: "area", "faces", or "bbox".
         weld_tol: Spatial welding tolerance as a fraction of scene bounding-box diagonal (>= 0.0).
         connectivity: Graph connectivity mode: "vertex" or "edge".
+        merge_intersecting: Merge topologically separate shells whose surfaces touch or intersect in 3D.
         export_stl: Also write a binary .stl alongside the output .glb.
         stl_up_axis: Target vertical axis for exported .stl ("z" rotates glTF Y-up to Z-up, or "y").
         dry_run: Inspect and compute component stats without writing any output files.
@@ -1622,6 +2047,7 @@ def clean_glb_file(
         metric=metric,
         keep_components=keep_components,
         min_ratio=min_ratio,
+        merge_intersecting=merge_intersecting,
     )
 
     kept_comp_count = sum(1 for c in component_infos if c.kept)
@@ -1676,6 +2102,7 @@ def clean_stl_file(
     metric: str = "area",
     weld_tol: float = 1e-5,
     connectivity: str = "vertex",
+    merge_intersecting: bool = True,
     dry_run: bool = False,
 ) -> CleanupStats:
     """
@@ -1730,6 +2157,7 @@ def clean_stl_file(
         metric=metric,
         keep_components=keep_components,
         min_ratio=min_ratio,
+        merge_intersecting=merge_intersecting,
     )
 
     kept_comp_count = sum(1 for c in component_infos if c.kept)
@@ -1773,6 +2201,7 @@ def clean_file(
     metric: str = "area",
     weld_tol: float = 1e-5,
     connectivity: str = "vertex",
+    merge_intersecting: bool = True,
     export_stl: bool = False,
     stl_up_axis: str = "z",
     dry_run: bool = False,
@@ -1794,6 +2223,7 @@ def clean_file(
             metric=metric,
             weld_tol=weld_tol,
             connectivity=connectivity,
+            merge_intersecting=merge_intersecting,
             export_stl=export_stl,
             stl_up_axis=stl_up_axis,
             dry_run=dry_run,
@@ -1809,6 +2239,7 @@ def clean_file(
             metric=metric,
             weld_tol=weld_tol,
             connectivity=connectivity,
+            merge_intersecting=merge_intersecting,
             dry_run=dry_run,
         )
     raise ValueError(f"Unsupported file format: {src.suffix!r} (expected .glb or .stl)")
@@ -1880,6 +2311,7 @@ def clean_directory(
     metric: str = "area",
     weld_tol: float = 1e-5,
     connectivity: str = "vertex",
+    merge_intersecting: bool = True,
     export_stl: bool = False,
     stl_up_axis: str = "z",
     dry_run: bool = False,
@@ -1957,6 +2389,7 @@ def clean_directory(
                 metric=metric,
                 weld_tol=weld_tol,
                 connectivity=connectivity,
+                merge_intersecting=merge_intersecting,
                 export_stl=export_stl,
                 stl_up_axis=stl_up_axis,
                 dry_run=dry_run,
@@ -1993,6 +2426,7 @@ def clean_glbs_from_directory(
     metric: str = "area",
     weld_tol: float = 1e-5,
     connectivity: str = "vertex",
+    merge_intersecting: bool = True,
     export_stl: bool = False,
     stl_up_axis: str = "z",
     dry_run: bool = False,
@@ -2010,6 +2444,7 @@ def clean_glbs_from_directory(
         metric=metric,
         weld_tol=weld_tol,
         connectivity=connectivity,
+        merge_intersecting=merge_intersecting,
         export_stl=export_stl,
         stl_up_axis=stl_up_axis,
         dry_run=dry_run,
@@ -2081,6 +2516,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Component connectivity: 'vertex' (shared 3D point) or 'edge' (shared 3D edge)",
     )
     parser.add_argument(
+        "--no-merge-intersecting",
+        action="store_true",
+        help="Disable merging topologically separate shells whose surfaces touch or intersect in 3D space",
+    )
+    parser.add_argument(
         "--export-stl",
         action="store_true",
         help="Also export cleaned geometry as a binary .stl alongside each output .glb (ignored for .stl inputs)",
@@ -2140,6 +2580,7 @@ if __name__ == "__main__":
             metric=cli_args.metric,
             weld_tol=cli_args.weld_tol,
             connectivity=cli_args.connectivity,
+            merge_intersecting=not cli_args.no_merge_intersecting,
             export_stl=cli_args.export_stl,
             stl_up_axis=cli_args.stl_up_axis,
             dry_run=cli_args.dry_run,
@@ -2160,6 +2601,7 @@ if __name__ == "__main__":
             metric=cli_args.metric,
             weld_tol=cli_args.weld_tol,
             connectivity=cli_args.connectivity,
+            merge_intersecting=not cli_args.no_merge_intersecting,
             export_stl=cli_args.export_stl,
             stl_up_axis=cli_args.stl_up_axis,
             dry_run=cli_args.dry_run,
