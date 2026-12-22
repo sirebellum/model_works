@@ -1538,7 +1538,11 @@ def test_explore_body_inconspicuous_and_front_axis(tmp_path: Path) -> None:
     torso_base = _make_stilt_isolated_torso()
     # Attach a thin blocker slab 1.5 mm beneath the torso underside (disconnected preserved part)
     # so the horizontal underside is blocked, forcing selection between +Y and -Y side walls.
-    blocker = m3d.Manifold.cube([34.0, 26.0, 1.5]).translate([-17.0, -13.0, 15.0])
+    stilt_clear = (
+        m3d.Manifold.cylinder(4.0, 1.8, 1.8, 24, False).translate([-8.0, 0.0, 14.0])
+        + m3d.Manifold.cylinder(4.0, 1.8, 1.8, 24, False).translate([8.0, 0.0, 14.0])
+    )
+    blocker = m3d.Manifold.cube([34.0, 26.0, 1.5]).translate([-17.0, -13.0, 15.0]) - stilt_clear
     # Slightly raise bottom of stilts/pedestal blocker clearance via single pedestal with side-blocked bottom
     sym_mesh = trimesh.util.concatenate([_m3d_to_trimesh(torso_base), _m3d_to_trimesh(blocker)])
     in_sym = _write_stl(sym_mesh, tmp_path / "sym_front.stl")
@@ -1595,7 +1599,11 @@ def test_explore_body_no_collateral_piercing(tmp_path: Path) -> None:
     """Hovering shield 1.5 mm beneath torso underside blocks holes & stays unpierced."""
     torso_base = _make_stilt_isolated_torso()
     # Shield sits 1.5 mm below torso bottom (Z=18.0 -> shield top at Z=16.5, bottom Z=15.0)
-    shield_m = m3d.Manifold.cube([34.0, 26.0, 1.5]).translate([-17.0, -13.0, 15.0])
+    stilt_clear = (
+        m3d.Manifold.cylinder(4.0, 1.8, 1.8, 24, False).translate([-8.0, 0.0, 14.0])
+        + m3d.Manifold.cylinder(4.0, 1.8, 1.8, 24, False).translate([8.0, 0.0, 14.0])
+    )
+    shield_m = m3d.Manifold.cube([34.0, 26.0, 1.5]).translate([-17.0, -13.0, 15.0]) - stilt_clear
     shield_vol = float(shield_m.volume())
     combined = trimesh.util.concatenate([_m3d_to_trimesh(torso_base), _m3d_to_trimesh(shield_m)])
 
@@ -2071,8 +2079,15 @@ def test_explore_body_impossible_externally_blocked_cage(tmp_path: Path) -> None
     assert rep_a["recommendations"]
 
     # Subcase B: Disconnected outer cage shell at 1.0 mm gap -> preserved_part_collision
-    cage_disc = _make_bar_cage_around_box(
-        size_xyz, z_min=torso_z_min, gap=1.0, bar_thickness=1.2, spacing=2.8
+    stilt_clear_c = (
+        m3d.Manifold.cylinder(6.0, 1.6, 1.6, 24, False).translate([-5.6, 0.0, 14.0])
+        + m3d.Manifold.cylinder(6.0, 1.6, 1.6, 24, False).translate([5.6, 0.0, 14.0])
+    )
+    cage_disc = (
+        _make_bar_cage_around_box(
+            size_xyz, z_min=torso_z_min, gap=1.0, bar_thickness=1.2, spacing=2.8
+        )
+        - stilt_clear_c
     )
     disconnected = trimesh.util.concatenate([_m3d_to_trimesh(base), _m3d_to_trimesh(cage_disc)])
     in_disc = _write_stl(disconnected, tmp_path / "cage_disconnected.stl")
