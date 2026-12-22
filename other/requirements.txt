@@ -1,0 +1,9 @@
+manifold3d
+numpy
+pillow
+pymeshlab
+pyvista
+scikit-image
+scipy
+trimesh
+pytest

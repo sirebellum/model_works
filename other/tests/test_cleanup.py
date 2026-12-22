@@ -15,7 +15,27 @@ from pathlib import Path
 import numpy as np
 
 import cleanup
-import exhibit
+
+try:
+    import exhibit
+except ImportError:
+    exhibit = None
+
+
+def _stl_bounds_and_cell_count(stl_path: Path) -> tuple[tuple[float, float, float, float, float, float], int]:
+    """Return `((xmin, xmax, ymin, ymax, zmin, zmax), cell_count)` for an STL file."""
+    if exhibit is not None:
+        pv_mesh = exhibit._load_and_normalize_mesh(stl_path, up_axis="z")
+        b = pv_mesh.bounds
+        return (float(b[0]), float(b[1]), float(b[2]), float(b[3]), float(b[4]), float(b[5])), int(pv_mesh.n_cells)
+    parsed = cleanup._parse_stl(stl_path.read_bytes())
+    pts = parsed.tris.reshape((-1, 3))
+    bmin = pts.min(axis=0)
+    bmax = pts.max(axis=0)
+    return (
+        (float(bmin[0]), float(bmax[0]), float(bmin[1]), float(bmax[1]), float(bmin[2]), float(bmax[2])),
+        int(parsed.tris.shape[0]),
+    )
 
 
 def _box_mesh(
@@ -699,8 +719,7 @@ class TestCleanup(unittest.TestCase):
             self.assertEqual(tri_count, 12)
             self.assertEqual(len(stl_data), 84 + 12 * 50)
 
-            pv_mesh = exhibit._load_and_normalize_mesh(stats_z.stl_path, up_axis="z")
-            bounds = pv_mesh.bounds  # (xmin, xmax, ymin, ymax, zmin, zmax)
+            bounds, _ = _stl_bounds_and_cell_count(stats_z.stl_path)  # (xmin, xmax, ymin, ymax, zmin, zmax)
             z_extent = bounds[5] - bounds[4]
             x_extent = bounds[1] - bounds[0]
             self.assertGreater(z_extent, x_extent * 3.0)
@@ -712,8 +731,7 @@ class TestCleanup(unittest.TestCase):
                 export_stl=True,
                 stl_up_axis="y",
             )
-            pv_mesh_y = exhibit._load_and_normalize_mesh(stats_y.stl_path, up_axis="z")
-            bounds_y = pv_mesh_y.bounds
+            bounds_y, _ = _stl_bounds_and_cell_count(stats_y.stl_path)
             y_extent = bounds_y[3] - bounds_y[2]
             z_extent_y = bounds_y[5] - bounds_y[4]
             self.assertGreater(y_extent, z_extent_y * 3.0)
@@ -808,8 +826,7 @@ class TestCleanup(unittest.TestCase):
             self.assertTrue(np.array_equal(records["attr"], attrs[:12]))
 
             # Verify axes untouched (Y remains tall axis)
-            pv_mesh = exhibit._load_and_normalize_mesh(stats.output_path, up_axis="z")
-            bounds = pv_mesh.bounds
+            bounds, _ = _stl_bounds_and_cell_count(stats.output_path)
             self.assertGreater(bounds[3] - bounds[2], (bounds[5] - bounds[4]) * 3.0)
 
             re_stats = cleanup.clean_stl_file(stats.output_path, dry_run=True)
@@ -852,8 +869,8 @@ class TestCleanup(unittest.TestCase):
             self.assertTrue(out_text.rstrip().endswith("endsolid hero_0"))
             self.assertEqual(out_text.count("endfacet"), 12)
 
-            pv_mesh = exhibit._load_and_normalize_mesh(stats.output_path, up_axis="z")
-            self.assertEqual(pv_mesh.n_cells, 12)
+            _, n_cells = _stl_bounds_and_cell_count(stats.output_path)
+            self.assertEqual(n_cells, 12)
 
             re_stats = cleanup.clean_stl_file(stats.output_path, dry_run=True)
             self.assertEqual(re_stats.total_components, 1)
@@ -1055,6 +1072,147 @@ class TestCleanup(unittest.TestCase):
             )
             self.assertEqual(proc_dir.returncode, 0, msg=proc_dir.stderr)
             self.assertTrue((Path(tmp) / "cli_out" / "part.stl").is_file())
+
+    def test_intersecting_figure_on_wider_pedestal_stl_and_glb(self) -> None:
+        script_path = Path(__file__).resolve().parent.parent / "cleanup.py"
+        # Wide flat pedestal: [-10, 10] x [-10, 10] x [-0.5, 0.5], area = 880
+        pedestal = _box_mesh(0.0, 0.0, 0.0, 10.0, 10.0, 0.5)
+        # Narrower taller figure box: [-2, 2] x [-2, 2] x [0.0, 15.0], penetrates pedestal, area = 272 < 880
+        figure = _box_mesh(0.0, 0.0, 7.5, 2.0, 2.0, 7.5)
+        crumb = _box_mesh(25.0, 0.0, 0.0, 0.5, 0.5, 0.5)
+
+        stl_bytes = _build_binary_stl([pedestal, figure, crumb])
+        glb_bytes = _build_simple_glb([pedestal, figure, crumb])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            stl_src = Path(tmp) / "statue.stl"
+            glb_src = Path(tmp) / "statue.glb"
+            stl_src.write_bytes(stl_bytes)
+            glb_src.write_bytes(glb_bytes)
+
+            for src, ext in ((stl_src, ".stl"), (glb_src, ".glb")):
+                s_vert = cleanup.clean_file(src, output_path=Path(tmp) / f"merged_v{ext}", connectivity="vertex")
+                self.assertEqual(s_vert.total_components, 2)
+                self.assertEqual(s_vert.kept_components, 1)
+                self.assertEqual(s_vert.kept_faces, 24)
+                kept_comp = s_vert.components[0]
+                self.assertAlmostEqual(kept_comp.bbox_min[2], -0.5, places=4)
+                self.assertAlmostEqual(kept_comp.bbox_max[2], 15.0, places=4)
+
+                s_edge = cleanup.clean_file(src, output_path=Path(tmp) / f"merged_e{ext}", connectivity="edge")
+                self.assertEqual(s_edge.total_components, 2)
+                self.assertEqual(s_edge.kept_components, 1)
+                self.assertEqual(s_edge.kept_faces, 24)
+
+                s_off = cleanup.clean_file(
+                    src,
+                    output_path=Path(tmp) / f"no_merge{ext}",
+                    merge_intersecting=False,
+                )
+                self.assertEqual(s_off.total_components, 3)
+                self.assertEqual(s_off.kept_components, 1)
+                self.assertEqual(s_off.kept_faces, 12)
+                self.assertAlmostEqual(s_off.components[0].bbox_max[2], 0.5, places=4)
+
+            # Verify CLI --no-merge-intersecting flag
+            cli_out = Path(tmp) / "cli_nomerge.stl"
+            proc = subprocess.run(
+                [sys.executable, str(script_path), str(stl_src), "-o", str(cli_out), "--no-merge-intersecting"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            _, n_cells = _stl_bounds_and_cell_count(cli_out)
+            self.assertEqual(n_cells, 12)
+
+    def test_flush_touching_and_hovering_figure_on_pedestal(self) -> None:
+        pedestal = _box_mesh(0.0, 0.0, 0.0, 10.0, 10.0, 0.5)  # top at z = 0.5
+        figure_exact = _box_mesh(0.0, 0.0, 8.0, 2.0, 2.0, 7.5)  # bottom at z = 0.5
+        figure_near = _box_mesh(0.0, 0.0, 8.0 + 1e-6, 2.0, 2.0, 7.5)  # bottom at z = 0.5 + 1e-6
+        figure_hover = _box_mesh(0.0, 0.0, 8.05, 2.0, 2.0, 7.5)  # bottom at z = 0.55
+
+        # Open vertical wall resting flush on pedestal top z = 0.5 (no bottom cap)
+        wall_pos = np.array([[1.0, 1.0, 0.5], [5.0, 1.0, 0.5], [3.0, 1.0, 6.0]], dtype=np.float32)
+        wall_norm = np.zeros_like(wall_pos)
+        wall_uv = np.zeros((3, 2), dtype=np.float32)
+        wall_idx = np.array([0, 1, 2], dtype=np.uint16)
+        wall = (wall_pos, wall_norm, wall_uv, wall_idx)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, parts, expected_comps, expected_faces in (
+                ("exact", [pedestal, figure_exact], 1, 24),
+                ("near", [pedestal, figure_near], 1, 24),
+                ("wall", [pedestal, wall], 1, 13),
+                ("hover", [pedestal, figure_hover], 2, 12),
+            ):
+                src = Path(tmp) / f"{name}.stl"
+                src.write_bytes(_build_binary_stl(parts))
+                for conn in ("vertex", "edge"):
+                    stats = cleanup.clean_stl_file(src, dry_run=True, connectivity=conn)
+                    self.assertEqual(stats.total_components, expected_comps, msg=f"{name}/{conn}")
+                    self.assertEqual(stats.kept_faces, expected_faces, msg=f"{name}/{conn}")
+
+    def test_transitive_intersecting_chain_and_coplanar_star(self) -> None:
+        pedestal = _box_mesh(0.0, 0.0, 0.0, 10.0, 10.0, 0.5)
+        torso = _box_mesh(0.0, 0.0, 3.0, 1.5, 1.5, 2.8)  # penetrates pedestal
+        weapon = _box_mesh(3.0, 0.0, 4.0, 2.0, 0.4, 0.4)  # penetrates torso, not pedestal
+        crumb = _box_mesh(25.0, 0.0, 0.0, 0.2, 0.2, 0.2)
+
+        # Coplanar Star-of-David overlapping triangles (no vertex of either inside the other)
+        s1_pos = np.array([[0.0, 2.0, 0.0], [-1.732, -1.0, 0.0], [1.732, -1.0, 0.0]], dtype=np.float32)
+        s2_pos = np.array([[0.0, -2.0, 0.0], [1.732, 1.0, 0.0], [-1.732, 1.0, 0.0]], dtype=np.float32)
+        s_norm = np.zeros_like(s1_pos)
+        s_uv = np.zeros((3, 2), dtype=np.float32)
+        s_idx = np.array([0, 1, 2], dtype=np.uint16)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            chain_src = Path(tmp) / "chain.stl"
+            chain_src.write_bytes(_build_binary_stl([pedestal, torso, weapon, crumb]))
+            s_chain = cleanup.clean_stl_file(chain_src, dry_run=True)
+            self.assertEqual(s_chain.total_components, 2)
+            self.assertEqual(s_chain.kept_components, 1)
+            self.assertEqual(s_chain.kept_faces, 36)
+
+            star_src = Path(tmp) / "star.stl"
+            star_src.write_bytes(_build_binary_stl([(s1_pos, s_norm, s_uv, s_idx), (s2_pos, s_norm, s_uv, s_idx)]))
+            s_star = cleanup.clean_stl_file(star_src, dry_run=True, connectivity="edge")
+            self.assertEqual(s_star.total_components, 1)
+            self.assertEqual(s_star.kept_faces, 2)
+
+    def test_real_fixtures_jabba_and_wraith_preserve_figure_and_pedestal(self) -> None:
+        fixtures_dir = Path(__file__).resolve().parents[2] / "printguard" / "tests" / "fixtures"
+        jabba_path = fixtures_dir / "jabba.stl"
+        wraith_path = fixtures_dir / "wraith.stl"
+        if not jabba_path.is_file() or not wraith_path.is_file():
+            self.skipTest("Real STL fixtures (jabba.stl / wraith.stl) not available.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jabba_out = Path(tmp) / "jabba_clean.stl"
+            j_stats = cleanup.clean_stl_file(jabba_path, output_path=jabba_out)
+            self.assertTrue(j_stats.modified)
+            self.assertEqual(j_stats.total_components, 5)
+            self.assertEqual(j_stats.kept_components, 1)
+            self.assertEqual(j_stats.kept_faces, 1998632)
+            self.assertEqual(j_stats.removed_faces, 1492)
+            j_kept = j_stats.components[0]
+            self.assertLessEqual(j_kept.bbox_min[2], -0.49)
+            self.assertGreaterEqual(j_kept.bbox_max[2], 32.0)
+            self.assertLessEqual(j_kept.bbox_min[0], -24.9)
+            self.assertGreaterEqual(j_kept.bbox_max[0], 24.9)
+
+            j_recheck = cleanup.clean_stl_file(jabba_out, dry_run=True)
+            self.assertEqual(j_recheck.total_components, 1)
+            self.assertFalse(j_recheck.modified)
+
+        w_stats = cleanup.clean_stl_file(wraith_path, dry_run=True)
+        self.assertEqual(w_stats.total_components, 5)
+        self.assertEqual(w_stats.kept_components, 1)
+        self.assertEqual(w_stats.kept_faces, 1996354)
+        self.assertEqual(w_stats.removed_faces, 3770)
+        w_kept = w_stats.components[0]
+        self.assertLessEqual(w_kept.bbox_min[2], -0.74)
+        self.assertGreaterEqual(w_kept.bbox_max[2], 50.0)
 
 
 if __name__ == "__main__":
